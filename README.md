@@ -2,6 +2,8 @@
 
 An order-fulfillment service in ASP.NET Core on .NET 10: it takes orders, reserves stock, moves each order through picking, packing and shipping, and tells client systems about every change by signed webhook.
 
+**[Open the control room](https://rammallela.github.io/fulfillment-api/)**, a live page that runs this engine in your browser (compiled to WebAssembly) and lets you break it: send 50 orders at once for 10 lamps, lose a response and retry, crash the process mid-change, take the webhook receiver down. Each experiment has a switch that turns its safeguard off, so you can watch what goes wrong without it.
+
 What it's really about is staying correct when things go wrong, which is where real backends usually break:
 
 | Guarantee | How | Proved by |
@@ -12,7 +14,7 @@ What it's really about is staying correct when things go wrong, which is where r
 | **No acting on stale data.** Two people looking at the same order can't both act on it. | Responses carry an `ETag` with the order's version; send it as `If-Match` and a stale action gets `412`. | `If_match_protects_against_acting_on_a_stale_read...` |
 | **Clear refusals.** Shipping before packing, cancelling after shipping. | The lifecycle is a table, and every refusal explains what's possible instead, as RFC 9457 problem details. | `Nothing_moves_out_of_a_final_status_and_every_refusal_is_explained` |
 
-36 tests run on every push in GitHub Actions, and the container is built and smoke-tested there too.
+46 tests run on every push in GitHub Actions, and the container is built and smoke-tested there too.
 
 ## Try it
 
@@ -69,6 +71,12 @@ src/Fulfillment.Core    the engine: lifecycle rules, reservation, idempotency, o
                         Plain .NET, no packages, so it can run anywhere, including in a browser.
 src/Fulfillment.Api     ASP.NET Core minimal APIs over the engine: problem details, ETags,
                         rate limiting, health checks, a background dispatcher, OpenAPI
+src/Fulfillment.Lab     the experiments behind the control room: the same engine with each safeguard
+                        switchable, a simulated clock, and a webhook receiver you can break
+src/Fulfillment.Browser the control room page, with the engine and lab compiled to WebAssembly
+                        (published to GitHub Pages by .github/workflows/pages.yml)
+tools/Fulfillment.DevHost  serves the page and the lab over HTTP, for working on the page
+                        without a WebAssembly build: open http://127.0.0.1:5090/?engine=http
 tests/                  xUnit: unit tests on the engine, and end-to-end tests that start the real
                         API on a local port and call it over HTTP
 ```
@@ -78,13 +86,13 @@ Some choices, and why:
 - **Optimistic concurrency, not locks.** Commits check versions instead of holding locks across a request. Most requests don't collide, so they never wait; the ones that do retry with a short randomized backoff. It works the same way on a single process or a database (a row version column).
 - **Whole-order allocation.** An order is allocated completely or backordered completely, so a warehouse never starts picking an order it can't finish.
 - **The outbox over "send after save".** Sending a webhook right after saving fails silently if the process dies between the two. Writing the delivery in the same commit makes the send retryable forever.
+- **The control room runs the real engine.** The page doesn't animate a script: every button calls the C# lab, and the animations replay what came back (how many times each request retried, which delivery attempt got through). The lab has its own tests, so what the page shows is checked on every push too.
 - **Telemetry through `System.Diagnostics`.** Spans (`ActivitySource`) and counters (`Meter`) named `Fulfillment`, which OpenTelemetry or `dotnet-counters` can collect, without the engine depending on either.
 
 Storage is in memory for now, behind an interface whose contract (atomic commits, version checks) the tests pin down.
 
 ## Roadmap
 
-- **Control room:** a live page where you fire 50 orders at once, retry requests and crash the dispatcher, and watch the guarantees hold, running the engine in your browser.
 - **PostgreSQL** through EF Core, with integration tests against a real database in a container, and a load test with published numbers.
 
 ## How I built it

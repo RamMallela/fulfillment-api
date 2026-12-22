@@ -1,6 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <RootNamespace>Fulfillment.Core</RootNamespace>
-    <Description>The order engine: lifecycle rules, stock reservation, idempotency and the outbox. No dependencies beyond .NET.</Description>
-  </PropertyGroup>
-</Project>

@@ -48,7 +48,7 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
                         $"Idempotency-Key '{idempotencyKey}' was already used for a different order ({seen.Response.Id}). Use a new key for a new order.");
                 Telemetry.Totals.Replay();
                 activity?.SetTag("idempotency.replayed", true);
-                return Result<PlaceOrderResult>.Success(new(seen.Response, Replayed: true));
+                return Result<PlaceOrderResult>.Success(new(seen.Response, Replayed: true, attempt));
             }
 
             var items = new List<InventoryItem>();
@@ -88,7 +88,7 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
                 Telemetry.OrdersPlaced.Add(1, new KeyValuePair<string, object?>("status", order.Status.ToString()));
                 activity?.SetTag("order.id", order.Id);
                 activity?.SetTag("order.status", order.Status.ToString());
-                return Result<PlaceOrderResult>.Success(new(order, Replayed: false));
+                return Result<PlaceOrderResult>.Success(new(order, Replayed: false, attempt));
             }
             await Lost(attempt, ct);
         }

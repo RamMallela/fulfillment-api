@@ -4,7 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <Version>0.1.1</Version>
+    <Version>0.2.0</Version>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <!-- CA1515/CA1848/CA2007 are library-style rules that add noise to an application this size. -->
@@ -12,6 +12,10 @@
   </PropertyGroup>
   <!-- `dotnet build -p:Offline=true` builds everything that doesn't need NuGet (the core and the API
        without its OpenAPI document), for machines that can't reach nuget.org. CI builds the full set. -->
+  <PropertyGroup Condition="'$(Offline)' == 'true'">
+    <!-- The vulnerability audit needs nuget.org; CI runs it on every push. -->
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(Offline)' != 'true'">
     <DefineConstants>$(DefineConstants);NUGET</DefineConstants>
   </PropertyGroup>

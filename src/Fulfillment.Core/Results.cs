@@ -24,6 +24,7 @@ public readonly record struct Result<T>(T? Value, Error? Error)
     public static implicit operator Result<T>(Error e) => new(default, e);
 }
 
-public sealed record PlaceOrderResult(Order Order, bool Replayed);
+/// <summary>Attempts counts the commits it took: more than 1 means the order lost a race and retried.</summary>
+public sealed record PlaceOrderResult(Order Order, bool Replayed, int Attempts = 1);
 
 public sealed record RestockResult(InventoryItem Item, IReadOnlyList<Order> Allocated);

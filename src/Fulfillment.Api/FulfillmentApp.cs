@@ -125,7 +125,7 @@ public static class FulfillmentApp
             var key = http.Request.Headers[IdempotencyHeader].ToString();
             var r = await svc.PlaceOrder(ClientOf(http), key, body.Lines ?? [], ct);
             if (!r.Ok) return Problem(r.Error!);
-            var (order, replayed) = r.Value!;
+            var (order, replayed, _) = r.Value!;
             if (replayed) http.Response.Headers["Idempotent-Replayed"] = "true";
             http.Response.Headers.ETag = ETag(order);
             return TypedResults.Created($"/v1/orders/{order.Id}", order);

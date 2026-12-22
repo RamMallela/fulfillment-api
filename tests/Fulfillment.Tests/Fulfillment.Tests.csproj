@@ -13,6 +13,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\..\src\Fulfillment.Api\Fulfillment.Api.csproj" />
+    <ProjectReference Include="..\..\src\Fulfillment.Lab\Fulfillment.Lab.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
