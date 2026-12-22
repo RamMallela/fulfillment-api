@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <!-- The control room: the page in wwwroot, and the engine and lab compiled to WebAssembly so they run
+       in the visitor's browser. CI publishes it to GitHub Pages. It needs NuGet (the browser runtime
+       pack), so it's left out of the offline build. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Keep plain file names (dotnet.js, not dotnet.<hash>.js) so the page's import path stays fixed. -->
+    <WasmFingerprintAssets>false</WasmFingerprintAssets>
+    <!-- HttpWebhookSender in the core uses reflection-based JSON; the browser build never calls it. -->
+    <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Fulfillment.Lab\Fulfillment.Lab.csproj" />
+  </ItemGroup>
+</Project>

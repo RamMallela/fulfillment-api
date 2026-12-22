@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fulfillment API: control room</title>
+<meta name="description" content="Break an order-fulfillment backend on purpose and watch its guarantees hold: 50 simultaneous orders, lost responses, crashes and a webhook receiver that's down. The real C# engine, running in your browser.">
+<meta property="og:title" content="Fulfillment API: control room">
+<meta property="og:description" content="The real C# engine of an order-fulfillment API, running in your browser. Switch its protections off and watch what breaks.">
+<link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="./" aria-label="Fulfillment API control room">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M4 7.5 12 12l8-4.5M12 12v9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+    <span>Fulfillment API</span><span class="sub">Control room</span>
+  </a>
+  <div class="engine" id="engine" role="status"><i></i><span>Starting the engine…</span></div>
+  <nav>
+    <a href="https://github.com/RamMallela/fulfillment-api">Source</a>
+    <a href="https://github.com/RamMallela/fulfillment-api#api">API reference</a>
+  </nav>
+</header>
+
+<main class="room">
+  <aside class="story" aria-label="Chapters">
+    <ol class="chapters" id="chapters" role="tablist">
+      <li><button role="tab" data-ch="race" aria-selected="true"><b>1</b>The last ten lamps</button></li>
+      <li><button role="tab" data-ch="retry"><b>2</b>The lost response</button></li>
+      <li><button role="tab" data-ch="crash"><b>3</b>The crash</button></li>
+      <li><button role="tab" data-ch="flaky"><b>4</b>The receiver is down</button></li>
+      <li><button role="tab" data-ch="board"><b>5</b>Run the floor</button></li>
+    </ol>
+    <section class="chapter" id="chapter" aria-live="polite"></section>
+  </aside>
+
+  <section class="stage" aria-label="System">
+    <figure class="diagram" id="diagram" aria-label="Requests flowing through the system"></figure>
+    <div class="view" id="view"></div>
+  </section>
+
+  <section class="log" aria-label="Requests">
+    <header><h2>Requests</h2><div class="stats" id="stats"></div></header>
+    <ol id="log"></ol>
+  </section>
+</main>
+
+<div class="boot" id="boot" role="status">
+  <div class="boot-card">
+    <div class="boot-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+    <p class="boot-title">Starting the C# engine in your browser</p>
+    <p class="boot-sub" id="boot-sub">Downloading .NET compiled to WebAssembly. Nothing here talks to a server: every order is placed and every race is run on your machine.</p>
+  </div>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

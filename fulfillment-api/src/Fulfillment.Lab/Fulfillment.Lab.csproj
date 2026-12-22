@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Fulfillment.Lab</RootNamespace>
+    <Description>Experiments on the engine for the control room: run a scenario with any protection switched off and see what breaks. Plain .NET, so it runs in the browser too.</Description>
+    <IsTrimmable>true</IsTrimmable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Fulfillment.Core\Fulfillment.Core.csproj" />
+  </ItemGroup>
+</Project>

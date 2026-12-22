@@ -1,0 +1,100 @@
+# Fulfillment API
+
+An order-fulfillment service in ASP.NET Core on .NET 10: it takes orders, reserves stock, moves each order through picking, packing and shipping, and tells client systems about every change by signed webhook.
+
+**[Open the control room](https://rammallela.github.io/fulfillment-api/)**, a live page that runs this engine in your browser (compiled to WebAssembly) and lets you break it: send 50 orders at once for 10 lamps, lose a response and retry, crash the process mid-change, take the webhook receiver down. Each experiment has a switch that turns its safeguard off, so you can watch what goes wrong without it.
+
+What it's really about is staying correct when things go wrong, which is where real backends usually break:
+
+| Guarantee | How | Proved by |
+|---|---|---|
+| **No overselling.** 50 orders arriving at once for the last 10 units: exactly 10 get stock, 40 are backordered. | Every change is one atomic commit that checks the versions it read (optimistic concurrency). A request that loses the race starts over from fresh stock. | `Fifty_simultaneous_orders_for_ten_units_allocate_exactly_ten`, and over HTTP `Fifty_concurrent_http_orders_never_oversell`. The control test turns version checks off and watches the same race oversell. |
+| **Retries can't duplicate.** A client whose request timed out can send it again safely. | Clients send an `Idempotency-Key`. The key is stored in the same commit as the order, so the retry gets the original response back, marked `Idempotent-Replayed: true`. Reusing a key for a different order is refused. | `Twenty_simultaneous_retries_of_one_request_create_one_order` and four more |
+| **No lost or phantom events.** An order can't end up shipped without a "shipped" webhook, or the other way round. | Transactional outbox: the event and its deliveries are written in the same commit as the change; a background dispatcher sends them, retrying with exponential backoff and jitter. | `Pending_deliveries_survive_a_crash_and_the_next_dispatcher_sends_them`, and end to end, a real receiver that's down for the first two posts still gets every event, each with a valid signature. |
+| **No acting on stale data.** Two people looking at the same order can't both act on it. | Responses carry an `ETag` with the order's version; send it as `If-Match` and a stale action gets `412`. | `If_match_protects_against_acting_on_a_stale_read...` |
+| **Clear refusals.** Shipping before packing, cancelling after shipping. | The lifecycle is a table, and every refusal explains what's possible instead, as RFC 9457 problem details. | `Nothing_moves_out_of_a_final_status_and_every_refusal_is_explained` |
+
+46 tests run on every push in GitHub Actions, and the container is built and smoke-tested there too.
+
+## Try it
+
+With Docker:
+
+```bash
+docker build -t fulfillment-api .
+docker run -p 8080:8080 fulfillment-api
+```
+
+Or with the [.NET 10 SDK](https://dotnet.microsoft.com/download): `dotnet run --project src/Fulfillment.Api`.
+
+Then place an order. The service starts with a small catalog; the desk lamp has only 10 units.
+
+```bash
+curl -i -X POST localhost:8080/v1/orders \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: 7f3c2a90' \
+  -d '{"lines":[{"sku":"LAMP-DESK-LED","quantity":2}]}'
+```
+
+Send the same request again and you get the same order back, with `Idempotent-Replayed: true`. Try `POST /v1/orders/{id}/ship` before packing and you get a `409` that says why. The OpenAPI document is at `/openapi/v1.json`.
+
+## API
+
+| Method | Path | What it does |
+|---|---|---|
+| `POST` | `/v1/orders` | Place an order. Requires `Idempotency-Key`. Allocates every line, or backorders the whole order. |
+| `GET` | `/v1/orders`, `/v1/orders/{id}` | List (filter with `?status=`) or read one, with an `ETag`. |
+| `POST` | `/v1/orders/{id}/pick`, `pack`, `ship`, `cancel` | Move the order one step. Optional `If-Match`. Cancelling releases stock to the oldest waiting backorders. |
+| `GET` | `/v1/inventory`, `/v1/inventory/{sku}` | On hand, reserved and available. |
+| `POST` | `/v1/inventory/{sku}/restock` | Receive stock and allocate waiting backorders, oldest first. |
+| `POST` | `/v1/webhooks` | Subscribe a URL to order events, signed with HMAC-SHA256. |
+| `GET` | `/v1/events`, `/v1/deliveries` | The event log, and each delivery's attempts and last error. |
+| `GET` | `/v1/stats` | Orders by status, races retried, retries replayed, webhook outcomes. |
+| `GET` | `/health/live`, `/health/ready` | Liveness, and readiness (fails if the outbox dispatcher stalls). |
+
+The lifecycle:
+
+```
+received ──> allocated ──> picking ──> packed ──> shipped
+    │            │            │           │
+    └──> backordered          └───────────┴──> cancelled
+           (allocated when stock arrives)
+```
+
+Every error is a problem details document; [docs/errors.md](docs/errors.md) explains each type. Each client (`X-Client-Id`, or its IP address) has a token-bucket rate limit, and gets `429` with `Retry-After` when it runs out.
+
+Webhook bodies are signed like Stripe's: `Fulfillment-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "t.body">`. Receivers should check it with a tolerance on `t`, and use the event id (`Fulfillment-Event-Id`) to ignore duplicates, because delivery is at least once.
+
+## How it's built
+
+```
+src/Fulfillment.Core    the engine: lifecycle rules, reservation, idempotency, outbox, dispatcher.
+                        Plain .NET, no packages, so it can run anywhere, including in a browser.
+src/Fulfillment.Api     ASP.NET Core minimal APIs over the engine: problem details, ETags,
+                        rate limiting, health checks, a background dispatcher, OpenAPI
+src/Fulfillment.Lab     the experiments behind the control room: the same engine with each safeguard
+                        switchable, a simulated clock, and a webhook receiver you can break
+src/Fulfillment.Browser the control room page, with the engine and lab compiled to WebAssembly
+                        (published to GitHub Pages by .github/workflows/pages.yml)
+tools/Fulfillment.DevHost  serves the page and the lab over HTTP, for working on the page
+                        without a WebAssembly build: open http://127.0.0.1:5090/?engine=http
+tests/                  xUnit: unit tests on the engine, and end-to-end tests that start the real
+                        API on a local port and call it over HTTP
+```
+
+Some choices, and why:
+
+- **Optimistic concurrency, not locks.** Commits check versions instead of holding locks across a request. Most requests don't collide, so they never wait; the ones that do retry with a short randomized backoff. It works the same way on a single process or a database (a row version column).
+- **Whole-order allocation.** An order is allocated completely or backordered completely, so a warehouse never starts picking an order it can't finish.
+- **The outbox over "send after save".** Sending a webhook right after saving fails silently if the process dies between the two. Writing the delivery in the same commit makes the send retryable forever.
+- **The control room runs the real engine.** The page doesn't animate a script: every button calls the C# lab, and the animations replay what came back (how many times each request retried, which delivery attempt got through). The lab has its own tests, so what the page shows is checked on every push too.
+- **Telemetry through `System.Diagnostics`.** Spans (`ActivitySource`) and counters (`Meter`) named `Fulfillment`, which OpenTelemetry or `dotnet-counters` can collect, without the engine depending on either.
+
+Storage is in memory for now, behind an interface whose contract (atomic commits, version checks) the tests pin down.
+
+## Roadmap
+
+- **PostgreSQL** through EF Core, with integration tests against a real database in a container, and a load test with published numbers.
+
+## How I built it
+
+I worked for a year as a software engineer at a warehouse fulfillment company, on a different, private codebase. This project is written from scratch from public patterns (Stripe's idempotency keys, the transactional outbox, RFC 9457 problem details) and uses none of that company's code or data. I use Claude and ChatGPT as coding assistants, and I review and test what they write.

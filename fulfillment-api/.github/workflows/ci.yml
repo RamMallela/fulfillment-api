@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Install the WebAssembly build tools
+        run: dotnet workload install wasm-tools
+      - run: dotnet restore
+      - run: dotnet build --no-restore -c Release
+      - name: Test
+        run: dotnet test --no-build -c Release --logger "console;verbosity=normal"
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t fulfillment-api .
+      - name: Smoke test the container
+        run: |
+          docker run -d -p 8080:8080 --name api fulfillment-api
+          for i in $(seq 1 30); do curl -sf localhost:8080/health/ready && break; sleep 1; done
+          curl -sf localhost:8080/health/ready
+          curl -sf -X POST localhost:8080/v1/orders -H 'Content-Type: application/json' -H 'Idempotency-Key: smoke-1' \
+            -d '{"lines":[{"sku":"MUG-CER-12","quantity":2}]}' | grep '"status":"allocated"'
+          curl -sf localhost:8080/openapi/v1.json | grep '"/v1/orders"'

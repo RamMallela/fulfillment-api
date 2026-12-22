@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- For working on the control room without a WebAssembly build: serves the page and answers its lab
+       calls over HTTP with the same C# lab. Open http://localhost:5090/?engine=http -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Fulfillment.Lab\Fulfillment.Lab.csproj" />
+  </ItemGroup>
+</Project>
