@@ -1,5 +1,6 @@
 // Drives a running Fulfillment API over HTTP and reports throughput and latency, then checks that the
-// guarantees held: nothing oversold, retries never duplicated, no negative stock.
+// guarantees held: nothing oversold, retries never duplicated, no negative stock. It behaves like a
+// well-written client: a 503 (too much contention) is retried after Retry-After with the same key.
 //
 //   dotnet run --project tools/Fulfillment.LoadTest -- --url http://localhost:8080 --seconds 20 --clients 32
 //
@@ -23,6 +24,8 @@ using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 512, Pool
 using var http = new HttpClient(handler) { BaseAddress = new Uri(url), Timeout = TimeSpan.FromSeconds(30) };
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 var problems = new List<string>();
+var failures = new System.Collections.Concurrent.ConcurrentDictionary<int, int>();
+var retried = 0;
 var report = new StringBuilder();
 
 var root = await http.GetFromJsonAsync<JsonElement>("/", json);
@@ -54,7 +57,7 @@ await Task.WhenAll(Enumerable.Range(0, clients).Select(c => Task.Run(async () =>
     {
         var sku = skus[(c + n) % skus.Length];
         var t = Stopwatch.GetTimestamp();
-        using var res = await Post("/v1/orders", new { lines = new[] { new { sku, quantity = 1 } } }, client, $"{client}-{n++}");
+        using var res = await PlaceOrder(new { lines = new[] { new { sku, quantity = 1 } } }, client, $"{client}-{n++}");
         place.Add(t, res.StatusCode == HttpStatusCode.Created);
         if (res.StatusCode != HttpStatusCode.Created) continue;
         var id = (await res.Content.ReadFromJsonAsync<JsonElement>(json)).GetProperty("id").GetString();
@@ -67,7 +70,7 @@ var elapsed = sw.Elapsed.TotalSeconds;
 
 report.AppendLine("| Request | Count | Per second | p50 | p95 | p99 | Errors |").AppendLine("|---|---:|---:|---:|---:|---:|---:|");
 report.AppendLine(place.Row("POST /v1/orders", elapsed)).AppendLine(read.Row("GET /v1/orders/{id}", elapsed)).AppendLine();
-if (place.Errors > 0) problems.Add($"{place.Errors} order placements failed under sustained load.");
+if (place.Errors > 0) problems.Add($"{place.Errors} order placements failed under sustained load ({Statuses()}).");
 
 /* ---------- 2. Hot SKU: 200 simultaneous orders for 50 units ---------- */
 
@@ -81,7 +84,7 @@ var hot = new Recorder();
 var outcomes = await Task.WhenAll(Enumerable.Range(0, 200).Select(i => Task.Run(async () =>
 {
     var t = Stopwatch.GetTimestamp();
-    using var res = await Post("/v1/orders", new { lines = new[] { new { sku = Hot, quantity = 1 } } }, $"hot-{run}-{i}", $"hot-{run}-{i}");
+    using var res = await PlaceOrder(new { lines = new[] { new { sku = Hot, quantity = 1 } } }, $"hot-{run}-{i}", $"hot-{run}-{i}");
     hot.Add(t, res.StatusCode == HttpStatusCode.Created);
     return res.StatusCode == HttpStatusCode.Created ? (await res.Content.ReadFromJsonAsync<JsonElement>(json)).GetProperty("status").GetString() : $"HTTP {(int)res.StatusCode}";
 })));
@@ -99,7 +102,7 @@ if (hot.Errors > 0) problems.Add($"Hot SKU: {hot.Errors} requests failed: {strin
 
 var storm = await Task.WhenAll(Enumerable.Range(0, 50).Select(_ => Task.Run(async () =>
 {
-    using var res = await Post("/v1/orders", new { lines = new[] { new { sku = "MUG-CER-12", quantity = 1 } } }, $"storm-{run}", $"storm-{run}");
+    using var res = await PlaceOrder(new { lines = new[] { new { sku = "MUG-CER-12", quantity = 1 } } }, $"storm-{run}", $"storm-{run}");
     return res.StatusCode == HttpStatusCode.Created ? (await res.Content.ReadFromJsonAsync<JsonElement>(json)).GetProperty("id").GetString() : $"HTTP {(int)res.StatusCode}";
 })));
 var distinct = storm.Distinct().ToList();
@@ -107,6 +110,10 @@ report.AppendLine(CultureInfo.InvariantCulture, $"**Retry storm:** 50 simultaneo
 if (distinct.Count != 1 || distinct[0]!.StartsWith("HTTP", StringComparison.Ordinal)) problems.Add($"Retry storm: got {string.Join(", ", distinct)}.");
 
 /* ---------- Invariants ---------- */
+
+if (retried > 0)
+    report.AppendLine(CultureInfo.InvariantCulture,
+        $"**Contention:** {retried} time{(retried == 1 ? "" : "s")} the API answered 503 with Retry-After (a request lost the race for a stock row too often), and the client retried with the same Idempotency-Key, which can't create a duplicate.").AppendLine();
 
 foreach (var item in (await http.GetFromJsonAsync<JsonElement>("/v1/inventory", json)).EnumerateArray())
     if (item.GetProperty("available").GetInt32() < 0 || item.GetProperty("reserved").GetInt32() < 0)
@@ -118,6 +125,27 @@ if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 }
 return problems.Count == 0 ? 0 : 1;
 
 /* ---------- Helpers ---------- */
+
+// Places an order the way a well-behaved client should: a 503 means "too much contention, retry", so
+// wait for Retry-After and send the same request with the same Idempotency-Key, up to 3 times.
+async Task<HttpResponseMessage> PlaceOrder(object body, string client, string key)
+{
+    for (var attempt = 1; ; attempt++)
+    {
+        var res = await Post("/v1/orders", body, client, key);
+        if (res.StatusCode != HttpStatusCode.ServiceUnavailable || attempt > 3)
+        {
+            if (res.StatusCode != HttpStatusCode.Created) failures.AddOrUpdate((int)res.StatusCode, 1, (_, c) => c + 1);
+            return res;
+        }
+        Interlocked.Increment(ref retried);
+        var wait = res.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(1);
+        res.Dispose();
+        await Task.Delay(wait);
+    }
+}
+
+string Statuses() => string.Join(", ", failures.OrderBy(f => f.Key).Select(f => $"HTTP {f.Key} × {f.Value}"));
 
 Task<HttpResponseMessage> Post(string path, object body, string client, string? key = null)
 {

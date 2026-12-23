@@ -105,7 +105,7 @@ Both stores sit behind one interface, and one set of tests (`StoreContractTests.
 2. **Hot SKU:** 200 simultaneous orders for the last 50 lamps. Exactly 50 must be allocated and stock must match.
 3. **Retry storm:** 50 simultaneous copies of one request with one `Idempotency-Key`. Exactly one order may be created.
 
-It fails the build if anything was oversold, duplicated or went negative, or if any request errored.
+It behaves like a well-written client: when the API answers `503` with `Retry-After` (a request lost the race for a stock row too many times), it waits and retries with the same `Idempotency-Key`, which can't create a duplicate, and the summary counts how often that happened. It fails the build if anything was oversold, duplicated or went negative, or if any request still failed.
 
 To run it yourself, start the stack with the rate limit raised (otherwise you'd be measuring the limiter), then point the tool at it:
 
