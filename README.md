@@ -1,6 +1,6 @@
 # Fulfillment API
 
-An order-fulfillment service in ASP.NET Core on .NET 10: it takes orders, reserves stock, moves each order through picking, packing and shipping, and tells client systems about every change by signed webhook.
+An order-fulfillment service in ASP.NET Core on .NET 10 and PostgreSQL: it takes orders, reserves stock, moves each order through picking, packing and shipping, and tells client systems about every change by signed webhook.
 
 **[Open the control room](https://rammallela.github.io/fulfillment-api/)**, a live page that runs this engine in your browser (compiled to WebAssembly) and lets you break it: send 50 orders at once for 10 lamps, lose a response and retry, crash the process mid-change, take the webhook receiver down. Each experiment has a switch that turns its safeguard off, so you can watch what goes wrong without it.
 
@@ -10,24 +10,23 @@ What it's really about is staying correct when things go wrong, which is where r
 
 | Guarantee | How | Proved by |
 |---|---|---|
-| **No overselling.** 50 orders arriving at once for the last 10 units: exactly 10 get stock, 40 are backordered. | Every change is one atomic commit that checks the versions it read (optimistic concurrency). A request that loses the race starts over from fresh stock. | `Fifty_simultaneous_orders_for_ten_units_allocate_exactly_ten`, and over HTTP `Fifty_concurrent_http_orders_never_oversell`. The control test turns version checks off and watches the same race oversell. |
+| **No overselling.** 50 orders arriving at once for the last 10 units: exactly 10 get stock, 40 are backordered. | Every change is one atomic commit that checks the versions it read (optimistic concurrency). A request that loses the race starts over from fresh stock. | `Fifty_simultaneous_orders_for_ten_units_allocate_exactly_ten`, in memory and on PostgreSQL, and over HTTP `Fifty_concurrent_http_orders_never_oversell`. The control test turns version checks off and watches the same race oversell. On PostgreSQL a `CHECK` constraint also refuses to reserve more than is on hand. |
 | **Retries can't duplicate.** A client whose request timed out can send it again safely. | Clients send an `Idempotency-Key`. The key is stored in the same commit as the order, so the retry gets the original response back, marked `Idempotent-Replayed: true`. Reusing a key for a different order is refused. | `Twenty_simultaneous_retries_of_one_request_create_one_order` and four more |
-| **No lost or phantom events.** An order can't end up shipped without a "shipped" webhook, or the other way round. | Transactional outbox: the event and its deliveries are written in the same commit as the change; a background dispatcher sends them, retrying with exponential backoff and jitter. | `Pending_deliveries_survive_a_crash_and_the_next_dispatcher_sends_them`, and end to end, a real receiver that's down for the first two posts still gets every event, each with a valid signature. |
+| **No lost or phantom events.** An order can't end up shipped without a "shipped" webhook, or the other way round. | Transactional outbox: the event and its deliveries are written in the same commit as the change; a background dispatcher sends them, retrying with exponential backoff and jitter. | `Pending_deliveries_survive_a_crash_and_the_next_dispatcher_sends_them`, and end to end, a real receiver that's down for the first two posts still gets every event, each with a valid signature. On PostgreSQL, `Two_dispatchers_never_claim_the_same_delivery`. |
 | **No acting on stale data.** Two people looking at the same order can't both act on it. | Responses carry an `ETag` with the order's version; send it as `If-Match` and a stale action gets `412`. | `If_match_protects_against_acting_on_a_stale_read...` |
 | **Clear refusals.** Shipping before packing, cancelling after shipping. | The lifecycle is a table, and every refusal explains what's possible instead, as RFC 9457 problem details. | `Nothing_moves_out_of_a_final_status_and_every_refusal_is_explained` |
 
-46 tests run on every push in GitHub Actions, and the container is built and smoke-tested there too.
+65 tests run on every push in GitHub Actions, the database ones against a real PostgreSQL 16. CI also runs a [load test](#load-test) against the API on PostgreSQL, and builds and smoke-tests the container and the `docker compose` stack.
 
 ## Try it
 
-With Docker:
+With Docker, the API and PostgreSQL together:
 
 ```bash
-docker build -t fulfillment-api .
-docker run -p 8080:8080 fulfillment-api
+docker compose up --build
 ```
 
-Or with the [.NET 10 SDK](https://dotnet.microsoft.com/download): `dotnet run --project src/Fulfillment.Api`.
+Or with the [.NET 10 SDK](https://dotnet.microsoft.com/download): `dotnet run --project src/Fulfillment.Api`. Without a connection string it keeps everything in memory; set `ConnectionStrings__Fulfillment` to use PostgreSQL. The tables are created on first start.
 
 Then place an order. The service starts with a small catalog; the desk lamp has only 10 units.
 
@@ -79,23 +78,41 @@ src/Fulfillment.Browser the control room page, with the engine and lab compiled 
                         (published to GitHub Pages by .github/workflows/pages.yml)
 tools/Fulfillment.DevHost  serves the page and the lab over HTTP, for working on the page
                         without a WebAssembly build: open http://127.0.0.1:5090/?engine=http
-tests/                  xUnit: unit tests on the engine, and end-to-end tests that start the real
-                        API on a local port and call it over HTTP
+src/Fulfillment.Postgres  the store on PostgreSQL: Npgsql and plain SQL, schema.sql applied at startup
+tools/Fulfillment.LoadTest  drives a running API over HTTP and checks the guarantees under load
+tests/                  xUnit: unit tests on the engine, one set of store tests run against both
+                        stores, and end-to-end tests that start the real API and call it over HTTP
 ```
 
 Some choices, and why:
 
-- **Optimistic concurrency, not locks.** Commits check versions instead of holding locks across a request. Most requests don't collide, so they never wait; the ones that do retry with a short randomized backoff. It works the same way on a single process or a database (a row version column).
+- **Optimistic concurrency, not locks.** Commits check versions instead of holding locks across a request. Most requests don't collide, so they never wait; the ones that do retry. It works the same way in memory and in the database, where each write is `UPDATE ... WHERE version = @expected` and a write that touches no row rolls the whole transaction back.
+- **Backoff found by the load test.** The first PostgreSQL load test had 11 of 200 buyers of a hot SKU fail: every loser retried at the same moment, so each round let one through and some ran out of attempts. Retries now wait a random time up to an exponentially growing ceiling ("full jitter"), and the same test passes with no errors.
+- **Plain SQL through Npgsql, not an ORM.** The store is a handful of statements whose exact shape matters (version checks, `ON CONFLICT DO NOTHING` for idempotency keys, a fixed lock order so commits can't deadlock), so they're written out in [PostgresStore.cs](src/Fulfillment.Postgres/PostgresStore.cs) where they can be read and reviewed.
+- **Several API instances can share one database.** Each dispatcher claims due webhook deliveries with `FOR UPDATE SKIP LOCKED`, so no delivery is sent twice at once, and a claim expires if its instance dies. Schema setup takes an advisory lock, so instances starting together don't collide.
 - **Whole-order allocation.** An order is allocated completely or backordered completely, so a warehouse never starts picking an order it can't finish.
 - **The outbox over "send after save".** Sending a webhook right after saving fails silently if the process dies between the two. Writing the delivery in the same commit makes the send retryable forever.
 - **The control room runs the real engine.** The page doesn't animate a script: every button calls the C# lab, and the animations replay what came back (how many times each request retried, which delivery attempt got through). The lab has its own tests, so what the page shows is checked on every push too.
 - **Telemetry through `System.Diagnostics`.** Spans (`ActivitySource`) and counters (`Meter`) named `Fulfillment`, which OpenTelemetry or `dotnet-counters` can collect, without the engine depending on either.
 
-Storage is in memory for now, behind an interface whose contract (atomic commits, version checks) the tests pin down.
+Both stores sit behind one interface, and one set of tests (`StoreContractTests.cs`) pins down what every store must do: atomic commits, version checks, keys that can't be used twice. Take the version check out of the SQL and the 50-order test fails with all 50 lamps allocated. The `CHECK` constraint doesn't catch that, because each request writes a stale count instead of an impossible one, which is why the version check is the real guarantee.
 
-## Roadmap
+## Load test
 
-- **PostgreSQL** through EF Core, with integration tests against a real database in a container, and a load test with published numbers.
+[`tools/Fulfillment.LoadTest`](tools/Fulfillment.LoadTest/Program.cs) runs against the API in every CI run, on PostgreSQL and in memory, and writes its results to the run's summary in the Actions tab. It runs three phases:
+
+1. **Sustained traffic:** 32 clients place orders and read them back as fast as they can for 30 seconds, reporting requests per second and p50, p95 and p99 latency.
+2. **Hot SKU:** 200 simultaneous orders for the last 50 lamps. Exactly 50 must be allocated and stock must match.
+3. **Retry storm:** 50 simultaneous copies of one request with one `Idempotency-Key`. Exactly one order may be created.
+
+It fails the build if anything was oversold, duplicated or went negative, or if any request errored.
+
+To run it yourself, start the stack with the rate limit raised (otherwise you'd be measuring the limiter), then point the tool at it:
+
+```bash
+RATE_LIMIT=1000000 docker compose up --build -d
+dotnet run --project tools/Fulfillment.LoadTest -- --url http://localhost:8080
+```
 
 ## How I built it
 

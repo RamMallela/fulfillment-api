@@ -4,11 +4,13 @@
     <Project Path="src/Fulfillment.Browser/Fulfillment.Browser.csproj" />
     <Project Path="src/Fulfillment.Core/Fulfillment.Core.csproj" />
     <Project Path="src/Fulfillment.Lab/Fulfillment.Lab.csproj" />
+    <Project Path="src/Fulfillment.Postgres/Fulfillment.Postgres.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Fulfillment.Tests/Fulfillment.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/Fulfillment.DevHost/Fulfillment.DevHost.csproj" />
+    <Project Path="tools/Fulfillment.LoadTest/Fulfillment.LoadTest.csproj" />
   </Folder>
 </Solution>

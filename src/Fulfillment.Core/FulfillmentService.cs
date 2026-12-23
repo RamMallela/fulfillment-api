@@ -7,7 +7,10 @@ namespace Fulfillment.Core;
 public sealed class ServiceOptions
 {
     /// <summary>How many times a command retries after losing a race before giving up with Contention.</summary>
-    public int MaxAttempts { get; set; } = 12;
+    public int MaxAttempts { get; set; } = 24;
+
+    /// <summary>The longest pause between attempts. Pauses grow exponentially up to this.</summary>
+    public TimeSpan MaxBackoff { get; set; } = TimeSpan.FromMilliseconds(100);
 }
 
 /// <summary>
@@ -226,11 +229,17 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
     /* ---------- Helpers ---------- */
 
     /// <summary>After losing a race: a short, growing, randomized pause, so retries don't collide again in lockstep.</summary>
-    static Task Lost(int attempt, CancellationToken ct)
+    /// <summary>
+    /// After losing a race: pause for a random time up to 2 ms × 2^attempt, capped ("full jitter"). Without
+    /// the spread, every loser retries at the same moment and they collide again, so a hot SKU with 200
+    /// buyers would admit one winner per round. The load test measures this.
+    /// </summary>
+    Task Lost(int attempt, CancellationToken ct)
     {
         Telemetry.Totals.Conflict();
         Activity.Current?.AddEvent(new ActivityEvent("commit.conflict"));
-        return Task.Delay(TimeSpan.FromMilliseconds(Random.Shared.Next(1, 2 + 3 * attempt)), ct);
+        var ceiling = Math.Min(_opt.MaxBackoff.TotalMilliseconds, 2 * Math.Pow(2, attempt));
+        return Task.Delay(TimeSpan.FromMilliseconds(1 + Random.Shared.NextDouble() * ceiling), ct);
     }
 
     static Dictionary<string, string[]> Validate(string key, IReadOnlyList<OrderLine>? lines)

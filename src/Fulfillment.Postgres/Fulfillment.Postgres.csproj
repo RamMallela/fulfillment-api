@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The engine's storage on PostgreSQL, through Npgsql and plain SQL. -->
+  <PropertyGroup>
+    <!-- CA2100 asks for a review of SQL built at runtime. Here command text is assembled only from
+         constants (column lists), and every value goes through a parameter. -->
+    <NoWarn>$(NoWarn);CA2100</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Fulfillment.Core\Fulfillment.Core.csproj" />
+    <EmbeddedResource Include="schema.sql" LogicalName="Fulfillment.Postgres.schema.sql" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Offline)' != 'true'">
+    <PackageReference Include="Npgsql" Version="9.0.3" />
+  </ItemGroup>
+</Project>

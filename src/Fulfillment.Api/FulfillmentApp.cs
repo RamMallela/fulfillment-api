@@ -53,6 +53,14 @@ public static class FulfillmentApp
         });
         services.AddProblemDetails(o => o.CustomizeProblemDetails = c => c.ProblemDetails.Extensions["traceId"] = c.HttpContext.TraceIdentifier);
         services.TryAddSingleton(TimeProvider.System);
+#if NUGET
+        // With a connection string, orders live in PostgreSQL; without one, in memory (demos and tests).
+        if (builder.Configuration.GetConnectionString("Fulfillment") is { Length: > 0 } connection)
+            services.TryAddSingleton<IFulfillmentStore>(_ => new Fulfillment.Postgres.PostgresStore(connection, new Fulfillment.Postgres.PostgresStoreOptions
+            {
+                SeedCatalog = config.GetValue("SeedCatalog", true),
+            }));
+#endif
         services.TryAddSingleton<IFulfillmentStore>(_ => Catalog.Seeded());
         services.TryAddSingleton(sp => new FulfillmentService(sp.GetRequiredService<IFulfillmentStore>(), sp.GetRequiredService<TimeProvider>()));
         services.AddHttpClient<HttpWebhookSender>(c => c.Timeout = TimeSpan.FromSeconds(10));
@@ -61,7 +69,7 @@ public static class FulfillmentApp
         services.AddSingleton<DispatcherHeartbeat>();
         services.AddHostedService<DispatcherWorker>();
         services.AddHealthChecks()
-            .AddCheck("store", () => HealthCheckResult.Healthy(), tags: ["ready"])
+            .AddCheck<StoreHealthCheck>("store", tags: ["ready"])
             .AddCheck<DispatcherHealthCheck>("outbox-dispatcher", tags: ["ready"]);
         services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()
             .WithExposedHeaders("ETag", "Location", "Idempotent-Replayed", "Retry-After")));
@@ -106,6 +114,7 @@ public static class FulfillmentApp
         {
             name = "Fulfillment API",
             docs = "https://github.com/RamMallela/fulfillment-api",
+            storage = app.Services.GetRequiredService<IFulfillmentStore>() is InMemoryStore ? "memory" : "postgres",
             endpoints = Endpoints,
         })).ExcludeFromDescription();
 

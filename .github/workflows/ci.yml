@@ -7,6 +7,18 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fulfillment
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      # Turns on the database tests (they're skipped without it).
+      FULFILLMENT_TEST_POSTGRES: Host=localhost;Username=postgres;Password=postgres;Database=fulfillment;Maximum Pool Size=60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -16,8 +28,44 @@ jobs:
         run: dotnet workload install wasm-tools
       - run: dotnet restore
       - run: dotnet build --no-restore -c Release
-      - name: Test
+      - name: Test (in memory and on PostgreSQL)
         run: dotnet test --no-build -c Release --logger "console;verbosity=normal"
+
+  load:
+    needs: test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fulfillment
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      # The default limit (60 requests a second per client) would just measure the rate limiter.
+      Fulfillment__RateLimit__PerSecond: "1000000"
+      Fulfillment__RateLimit__Burst: "1000000"
+      Logging__LogLevel__Default: Warning
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet publish src/Fulfillment.Api -c Release -o out/api
+      - run: dotnet build tools/Fulfillment.LoadTest -c Release
+      - name: Load test on PostgreSQL
+        run: |
+          ConnectionStrings__Fulfillment="Host=localhost;Username=postgres;Password=postgres;Database=fulfillment;Maximum Pool Size=50" \
+            dotnet out/api/Fulfillment.Api.dll --urls http://localhost:8080 &
+          for i in $(seq 1 60); do curl -sf localhost:8080/health/ready && break; sleep 1; done
+          dotnet run --project tools/Fulfillment.LoadTest -c Release --no-build -- --url http://localhost:8080 --seconds 30 --clients 32 --label PostgreSQL
+      - name: Load test in memory
+        run: |
+          dotnet out/api/Fulfillment.Api.dll --urls http://localhost:8081 &
+          for i in $(seq 1 60); do curl -sf localhost:8081/health/ready && break; sleep 1; done
+          dotnet run --project tools/Fulfillment.LoadTest -c Release --no-build -- --url http://localhost:8081 --seconds 30 --clients 32 --label "in-memory"
 
   docker:
     needs: test
@@ -33,3 +81,13 @@ jobs:
           curl -sf -X POST localhost:8080/v1/orders -H 'Content-Type: application/json' -H 'Idempotency-Key: smoke-1' \
             -d '{"lines":[{"sku":"MUG-CER-12","quantity":2}]}' | grep '"status":"allocated"'
           curl -sf localhost:8080/openapi/v1.json | grep '"/v1/orders"'
+          docker rm -f api
+      - name: Smoke test docker compose (API and PostgreSQL)
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 60); do curl -sf localhost:8080/health/ready && break; sleep 1; done
+          curl -sf localhost:8080/ | grep '"storage":"postgres"'
+          curl -sf -X POST localhost:8080/v1/orders -H 'Content-Type: application/json' -H 'Idempotency-Key: compose-1' \
+            -d '{"lines":[{"sku":"MUG-CER-12","quantity":2}]}' | grep '"status":"allocated"'
+          docker compose exec -T db psql -U postgres -d fulfillment -tAc "select reserved from inventory where sku = 'MUG-CER-12'" | grep -x 2
+          docker compose down -v

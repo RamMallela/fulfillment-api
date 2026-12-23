@@ -56,3 +56,20 @@ public sealed class DispatcherHealthCheck(DispatcherHeartbeat heartbeat, TimePro
             : HealthCheckResult.Unhealthy(last is null ? "The dispatcher hasn't run yet." : $"No pass since {last:O}."));
     }
 }
+
+/// <summary>Ready only while the store answers: one indexed lookup, cheap enough to probe often.</summary>
+public sealed class StoreHealthCheck(IFulfillmentStore store) : IHealthCheck
+{
+    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await store.GetInventory("health-check", cancellationToken);
+            return HealthCheckResult.Healthy();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return HealthCheckResult.Unhealthy("The store isn't answering.", ex);
+        }
+    }
+}

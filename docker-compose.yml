@@ -1,0 +1,30 @@
+# The API with PostgreSQL:  docker compose up --build   then  http://localhost:8080
+# Just the database, for running the database tests:  docker compose up db
+#   FULFILLMENT_TEST_POSTGRES="Host=localhost;Username=postgres;Password=fulfillment;Database=fulfillment" dotnet test
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: fulfillment
+      POSTGRES_DB: fulfillment
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      ConnectionStrings__Fulfillment: Host=db;Username=postgres;Password=fulfillment;Database=fulfillment
+      # Requests a second per client. Raise it for the load test: RATE_LIMIT=1000000 docker compose up
+      Fulfillment__RateLimit__PerSecond: ${RATE_LIMIT:-60}
+      Fulfillment__RateLimit__Burst: ${RATE_LIMIT:-120}
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
