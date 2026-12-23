@@ -4,6 +4,8 @@ An order-fulfillment service in ASP.NET Core on .NET 10: it takes orders, reserv
 
 **[Open the control room](https://rammallela.github.io/fulfillment-api/)**, a live page that runs this engine in your browser (compiled to WebAssembly) and lets you break it: send 50 orders at once for 10 lamps, lose a response and retry, crash the process mid-change, take the webhook receiver down. Each experiment has a switch that turns its safeguard off, so you can watch what goes wrong without it.
 
+<a href="https://rammallela.github.io/fulfillment-api/"><img src="assets/control-room.jpg" alt="The control room: 50 simultaneous orders for 10 desk lamps; exactly 10 are allocated, 40 backordered, and 177 commits lost a race and retried" width="100%"></a>
+
 What it's really about is staying correct when things go wrong, which is where real backends usually break:
 
 | Guarantee | How | Proved by |
