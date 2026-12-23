@@ -107,6 +107,15 @@ Both stores sit behind one interface, and one set of tests (`StoreContractTests.
 
 It behaves like a well-written client: when the API answers `503` with `Retry-After` (a request lost the race for a stock row too many times), it waits and retries with the same `Idempotency-Key`, which can't create a duplicate, and the summary counts how often that happened. It fails the build if anything was oversold, duplicated or went negative, or if any request still failed.
 
+From one run on a standard GitHub-hosted runner, with the API and PostgreSQL 16 on the same machine:
+
+| Request (PostgreSQL) | Count in 30 s | Per second | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|---:|
+| `POST /v1/orders` | 15,214 | 506 | 25.9 ms | 250.4 ms | 519.6 ms |
+| `GET /v1/orders/{id}` | 15,213 | 506 | 1.9 ms | 9.4 ms | 15.3 ms |
+
+Hot SKU: 200 simultaneous orders for the last 50 lamps gave exactly 50 allocated and 150 backordered, and the lamp's row showed 50 reserved, 0 available. The retry storm created 1 order. Reads are fast, and orders pay for contention: every order in this test competes for one of 7 stock rows, so their tail latency is mostly losing races and retrying. With a realistic catalog of thousands of SKUs, collisions would be rare. The figures for every run, in memory too, are in its summary in the Actions tab.
+
 To run it yourself, start the stack with the rate limit raised (otherwise you'd be measuring the limiter), then point the tool at it:
 
 ```bash
