@@ -2,6 +2,10 @@
 
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version (0.x.0) may change behavior; anything that does is marked **Breaking** with what to do.
 
+## 0.4.1
+
+- Publishing the image uses the standard Docker actions.
+
 ## 0.4.0
 
 Ready for a pilot: tenants, API keys and the operations around them.
