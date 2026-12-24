@@ -38,7 +38,7 @@ public static class FulfillmentApp
 {
     public const string ClientHeader = "X-Client-Id";
     public const string IdempotencyHeader = "Idempotency-Key";
-    static readonly string[] Endpoints = ["POST /v1/orders", "GET /v1/orders/{id}", "POST /v1/orders/{id}/{pick|pack|ship|cancel}", "GET /v1/inventory", "PUT /v1/inventory/{sku}", "POST /v1/inventory/{sku}/restock", "POST /v1/inventory/{sku}/adjust", "POST /v1/webhooks", "GET /v1/events", "GET /v1/stats", "/admin/tenants (operator)"];
+    static readonly string[] Endpoints = ["POST /v1/orders", "GET /v1/orders/{id}", "POST /v1/orders/{id}/{pick|pack|ship|cancel}", "GET /v1/inventory", "GET /v1/inventory/{sku}/movements", "PUT /v1/inventory/{sku}", "POST /v1/inventory/{sku}/restock", "POST /v1/inventory/{sku}/adjust", "POST /v1/webhooks", "GET /v1/events", "GET /v1/stats", "/admin/tenants (operator)"];
     const string ErrorDocs = "https://github.com/RamMallela/fulfillment-api/blob/main/docs/errors.md#";
 
     const string ApiIntro = """
@@ -95,8 +95,12 @@ public static class FulfillmentApp
 
         // Each request works on its tenant's store, which TenantAuth looks up from the key.
         services.AddScoped<TenantContext>();
+        services.AddHttpContextAccessor();
         services.TryAddScoped(sp => new FulfillmentService(
-            sp.GetRequiredService<TenantContext>().Store ?? throw new InvalidOperationException("No tenant for this request."), sp.GetRequiredService<TimeProvider>()));
+            sp.GetRequiredService<TenantContext>().Store ?? throw new InvalidOperationException("No tenant for this request."), sp.GetRequiredService<TimeProvider>())
+        {
+            Actor = sp.GetService<IHttpContextAccessor>()?.HttpContext is { } http ? ClientOf(http) : null,
+        });
         services.AddHttpClient<HttpWebhookSender>(c => c.Timeout = TimeSpan.FromSeconds(10));
         services.TryAddSingleton<IWebhookSender>(sp => sp.GetRequiredService<HttpWebhookSender>());
         services.Configure<DispatcherSettings>(config.GetSection("Dispatcher"));
@@ -201,7 +205,7 @@ public static class FulfillmentApp
         .WithSummary("Get an order")
         .WithDescription("Returns an ETag with the order's version. Send it back as If-Match on an action to make sure nobody changed the order in between.");
 
-        g.MapPost("/{id}/{action}", async Task<IResult> (string id, string action, HttpContext http, FulfillmentService svc, CancellationToken ct) =>
+        g.MapPost("/{id}/{action}", async Task<IResult> (string id, string action, HttpContext http, [FromBody] ShipmentDetails? shipment, FulfillmentService svc, CancellationToken ct) =>
         {
             if (!Enum.TryParse<OrderAction>(action, ignoreCase: true, out var act) || !Enum.IsDefined(act))
                 return Problem(new Error(ErrorKind.NotFound, $"'{action}' isn't an action. Use pick, pack, ship or cancel."));
@@ -212,13 +216,13 @@ public static class FulfillmentApp
                 if (!TryParseETag(ifMatch, out var v)) return Problem(new Error(ErrorKind.Validation, "If-Match should be an ETag from this API, like \"3\".", new Dictionary<string, string[]> { ["If-Match"] = ["Not an ETag from this API."] }));
                 expected = v;
             }
-            var r = await svc.Act(id, act, expected, ct);
+            var r = await svc.Act(id, act, expected, shipment, ct);
             if (!r.Ok) return Problem(r.Error!);
             http.Response.Headers.ETag = ETag(r.Value!);
             return TypedResults.Ok(r.Value);
         })
         .WithSummary("Pick, pack, ship or cancel an order")
-        .WithDescription("Moves the order one step. Invalid moves (shipping before packing, anything after shipping) are refused with 409 and an explanation. With If-Match, a stale version is refused with 412.");
+        .WithDescription("Moves the order one step. Invalid moves (shipping before packing, anything after shipping) are refused with 409 and an explanation. With If-Match, a stale version is refused with 412. Ship can take a JSON body with the carrier, trackingNumber, service, trackingUrl and packages (weights in grams, sizes in millimetres); it's stored on the order and sent in the webhook.");
     }
 
     /* ---------- Inventory ---------- */
@@ -237,6 +241,11 @@ public static class FulfillmentApp
         })
         .WithSummary("Receive stock")
         .WithDescription("Adds units, then allocates waiting backorders for this SKU, oldest first.");
+
+        g.MapGet("/{sku}/movements", async (string sku, int? limit, FulfillmentService svc, CancellationToken ct) =>
+            TypedResults.Ok(await svc.Store.ListMovements(sku, Math.Clamp(limit ?? 100, 1, 1000), ct)))
+        .WithSummary("A SKU's stock history, newest first")
+        .WithDescription("Every change to on-hand and reserved stock: allocations, releases, shipments, restocks and adjustments, each with the order or reason, the client that made it, and the stock after it. Entries are written in the same transaction as the change and never edited.");
 
         g.MapPut("/{sku}", async Task<IResult> (string sku, [FromBody] ProductBody body, FulfillmentService svc, CancellationToken ct) =>
         {
@@ -290,11 +299,15 @@ public static class FulfillmentApp
 
     /* ---------- Helpers ---------- */
 
-    /// <summary>Which client a request belongs to, for idempotency keys and rate limits.</summary>
+    /// <summary>
+    /// Which client a request belongs to, for idempotency keys, rate limits and the stock history: its
+    /// X-Client-Id header, or else the visible prefix of its API key, or else (open mode) its IP address.
+    /// </summary>
     public static string ClientOf(HttpContext ctx)
     {
         var id = ctx.Request.Headers[ClientHeader].ToString();
         if (id.Length is > 0 and <= 64) return id;
+        if (ctx.Items[TenantAuth.KeyPrefixItem] is string prefix) return prefix;
         return ctx.Connection.RemoteIpAddress?.ToString() ?? IPAddress.Loopback.ToString();
     }
 

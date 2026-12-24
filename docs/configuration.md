@@ -22,6 +22,7 @@ The database user needs to create schemas and tables in its database (the API cr
 | `Fulfillment__Dispatcher__IntervalMs` | `500` | How often the webhook dispatcher looks for due deliveries. |
 | `Fulfillment__Dispatcher__MaxAttempts` | `8` | Delivery attempts before a webhook is marked dead. |
 | `Fulfillment__Dispatcher__BaseDelayMs` | `1000` | The first retry delay. Each later one doubles, with ±20% jitter. |
+| `POSTGRES_PORT` (docker compose only) | `5432` | The port PostgreSQL is reachable on from the host machine. The API doesn't use it. Change it if 5432 is taken. |
 | `ASPNETCORE_HTTP_PORTS` | `8080` | The port the API listens on inside the container. |
 | `Logging__LogLevel__Default` | `Information` | `Warning` for quieter logs. |
 

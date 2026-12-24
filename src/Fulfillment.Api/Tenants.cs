@@ -35,6 +35,7 @@ public sealed record CreateKeyBody(string Name);
 public static class TenantAuth
 {
     public const string ApiKeyHeader = "X-Api-Key";
+    public const string KeyPrefixItem = "fulfillment.key-prefix";
     const string ErrorDocs = "https://github.com/RamMallela/fulfillment-api/blob/main/docs/errors.md#";
 
     public static IApplicationBuilder UseTenantAuth(this IApplicationBuilder app, AuthOptions auth) => app.Use(async (http, next) =>
@@ -69,6 +70,7 @@ public static class TenantAuth
                 await Deny(http, 401, "unauthorized", "API key not recognized", "This key doesn't exist or has been revoked. Ask your operator for a new one.");
                 return;
             }
+            if (!auth.Open) http.Items[KeyPrefixItem] = Tenancy.PrefixOf(KeyFrom(http)!);
             var ctx = http.RequestServices.GetRequiredService<TenantContext>();
             ctx.Tenant = tenant;
             ctx.Store = directory.StoreFor(tenant!.Id);

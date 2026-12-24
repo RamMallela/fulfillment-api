@@ -15,6 +15,23 @@ public sealed record StatusChange(OrderStatus Status, DateTimeOffset At, string?
 /// and a write that expects an older version is refused, so two requests can't both act on the same
 /// snapshot.
 /// </summary>
+/// <summary>One box or pallet in a shipment. Weights in grams and sizes in millimetres, so nothing is lost to rounding.</summary>
+public sealed record Package(int WeightGrams, int? LengthMm = null, int? WidthMm = null, int? HeightMm = null);
+
+/// <summary>What the warehouse sends when it ships: the carrier, the tracking number and the packages.</summary>
+public sealed record ShipmentDetails(string Carrier, string TrackingNumber, string? Service = null, string? TrackingUrl = null, IReadOnlyList<Package>? Packages = null);
+
+/// <summary>How an order left the building, recorded on the order when it ships.</summary>
+public sealed record Shipment(string Carrier, string TrackingNumber, string? Service, string? TrackingUrl, IReadOnlyList<Package> Packages, DateTimeOffset ShippedAt);
+
+/// <summary>
+/// One change to a SKU's stock, recorded in the same commit as the change itself, so the history can't
+/// miss a change or show one that didn't happen. Kind is allocate, release, ship, restock or adjust.
+/// </summary>
+public sealed record StockMovement(
+    string Id, string Sku, string Kind, int OnHandChange, int ReservedChange, int OnHandAfter, int ReservedAfter,
+    string? OrderId, string? Note, string? Actor, DateTimeOffset At);
+
 /// <summary>Where an order ships. Country is a two-letter ISO 3166 code such as "US".</summary>
 public sealed record Address(string Name, string Line1, string? Line2, string City, string? Region, string PostalCode, string Country, string? Phone = null);
 
@@ -33,7 +50,8 @@ public sealed record Order(
     DateTimeOffset CreatedAt,
     IReadOnlyList<StatusChange> History,
     string? Reference = null,
-    Address? ShipTo = null)
+    Address? ShipTo = null,
+    Shipment? Shipment = null)
 {
     public bool IsFinal => Status is OrderStatus.Shipped or OrderStatus.Cancelled;
 

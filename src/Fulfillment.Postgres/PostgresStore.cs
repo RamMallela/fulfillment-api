@@ -112,7 +112,7 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
     /* ---------- Reads ---------- */
 
     const string InventoryColumns = "sku, name, on_hand, reserved, version";
-    const string OrderColumns = "id, client_id, status, version, created_at, lines, history, reference, ship_to";
+    const string OrderColumns = "id, client_id, status, version, created_at, lines, history, reference, ship_to, shipment";
     const string DeliveryColumns = "id, event_id, subscription_id, state, attempts, next_attempt_at, delivered_at, last_error";
 
     public async Task<InventoryItem?> GetInventory(string sku, CancellationToken ct = default) =>
@@ -166,6 +166,13 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
 
     public async Task<OrderEvent?> GetEvent(string id, CancellationToken ct = default) =>
         One(await Query($"SELECT {EventColumns} FROM events WHERE id = @id", ReadEvent, ct, ("id", id)));
+
+    public Task<IReadOnlyList<StockMovement>> ListMovements(string sku, int limit, CancellationToken ct = default) =>
+        Query("""
+            SELECT id, sku, kind, on_hand_change, reserved_change, on_hand_after, reserved_after, order_id, note, actor, at
+            FROM stock_movements WHERE sku = upper(@sku) ORDER BY seq DESC LIMIT @limit
+            """, r => new StockMovement(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.GetInt32(6),
+                MaybeString(r, 7), MaybeString(r, 8), MaybeString(r, 9), Time(r, 10)), ct, ("sku", sku), ("limit", limit));
 
     public Task<IReadOnlyList<Delivery>> ListDeliveries(int limit, CancellationToken ct = default) =>
         Query($"SELECT {DeliveryColumns} FROM deliveries ORDER BY next_attempt_at DESC, id DESC LIMIT @limit", ReadDelivery, ct, ("limit", limit));
@@ -253,24 +260,32 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
                 ("id", order.Id), ("client", order.ClientId), ("status", order.Status.ToString()), ("version", order.Version),
                 ("created", Utc(order.CreatedAt)), ("lines", ToJson(order.Lines)), ("history", ToJson(order.History)),
                 ("reference", order.Reference), ("ship_to", order.ShipTo is null ? null : ToJson(order.ShipTo)),
+                ("shipment", order.Shipment is null ? null : ToJson(order.Shipment)),
             };
             string sql;
             if (expected is null)
                 sql = """
-                    INSERT INTO orders (id, client_id, status, version, created_at, lines, history, reference, ship_to)
-                    VALUES (@id, @client, @status, @version, @created, @lines::jsonb, @history::jsonb, @reference::text, @ship_to::jsonb) ON CONFLICT DO NOTHING
+                    INSERT INTO orders (id, client_id, status, version, created_at, lines, history, reference, ship_to, shipment)
+                    VALUES (@id, @client, @status, @version, @created, @lines::jsonb, @history::jsonb, @reference::text, @ship_to::jsonb, @shipment::jsonb) ON CONFLICT DO NOTHING
                     """;
             else
             {
                 args.Add(("expected", expected));
                 sql = """
                     UPDATE orders SET status = @status, version = @version, lines = @lines::jsonb, history = @history::jsonb,
-                        reference = @reference::text, ship_to = @ship_to::jsonb
+                        reference = @reference::text, ship_to = @ship_to::jsonb, shipment = @shipment::jsonb
                     WHERE id = @id AND version = @expected
                     """;
             }
             if (await Exec(conn, tx, sql, ct, [.. args]) != 1) return false;
         }
+
+        foreach (var m in c.Movements)
+            await Exec(conn, tx, """
+                INSERT INTO stock_movements (id, sku, kind, on_hand_change, reserved_change, on_hand_after, reserved_after, order_id, note, actor, at)
+                VALUES (@id, @sku, @kind, @dh, @dr, @h, @r, @order::text, @note::text, @actor::text, @at)
+                """, ct, ("id", m.Id), ("sku", m.Sku), ("kind", m.Kind), ("dh", m.OnHandChange), ("dr", m.ReservedChange), ("h", m.OnHandAfter),
+                ("r", m.ReservedAfter), ("order", m.OrderId), ("note", m.Note), ("actor", m.Actor), ("at", Utc(m.At)));
 
         foreach (var e in c.Events)
             await Exec(conn, tx, "INSERT INTO events (id, type, order_id, status, order_version, at) VALUES (@id, @type, @order, @status, @version, @at)",
@@ -320,7 +335,7 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
 
     static Order ReadOrder(NpgsqlDataReader r) => new(
         r.GetString(0), r.GetString(1), FromJson<OrderLine[]>(r.GetString(5)), Enum.Parse<OrderStatus>(r.GetString(2)),
-        r.GetInt64(3), Time(r, 4), FromJson<StatusChange[]>(r.GetString(6)), MaybeString(r, 7), r.IsDBNull(8) ? null : FromJson<Address>(r.GetString(8)));
+        r.GetInt64(3), Time(r, 4), FromJson<StatusChange[]>(r.GetString(6)), MaybeString(r, 7), r.IsDBNull(8) ? null : FromJson<Address>(r.GetString(8)), r.IsDBNull(9) ? null : FromJson<Shipment>(r.GetString(9)));
 
     static OrderEvent ReadEvent(NpgsqlDataReader r) => new(
         r.GetString(0), r.GetString(1), r.GetString(2), Enum.Parse<OrderStatus>(r.GetString(3)), r.GetInt64(4), Time(r, 5));

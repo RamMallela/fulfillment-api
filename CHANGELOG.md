@@ -2,6 +2,14 @@
 
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version (0.x.0) may change behavior; anything that does is marked **Breaking** with what to do.
 
+## 0.5.0
+
+- **Shipment details.** `POST /v1/orders/{id}/ship` takes an optional body with the carrier, service, tracking number, tracking link and packages (weights in grams, sizes in millimetres). They're stored on the order as `shipment` and sent in the `order.shipped` webhook.
+- **Stock history.** Every change to a SKU's stock (allocate, release, ship, restock, adjust) is recorded in the same transaction as the change, with the order or reason, the client that made it and the stock afterwards. Read it at `GET /v1/inventory/{sku}/movements`. Entries are never edited.
+- **Clients are named after their key.** Without an `X-Client-Id` header, orders and history entries record the visible prefix of the API key (`fk_AbC1234`) rather than a network address.
+- **`POSTGRES_PORT`** in `.env` moves the database's host port in `docker compose`, for machines that already run PostgreSQL.
+- Migration 3 adds the `shipment` column and the `stock_movements` table. It's applied automatically at startup.
+
 ## 0.4.1
 
 - Publishing the image uses the standard Docker actions.

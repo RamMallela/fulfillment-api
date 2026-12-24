@@ -18,7 +18,7 @@ What it's really about is staying correct when things go wrong, which is where r
 | **No acting on stale data.** Two people looking at the same order can't both act on it. | Responses carry an `ETag` with the order's version; send it as `If-Match` and a stale action gets `412`. | `If_match_protects_against_acting_on_a_stale_read...` |
 | **Clear refusals.** Shipping before packing, cancelling after shipping. | The lifecycle is a table, and every refusal explains what's possible instead, as RFC 9457 problem details. | `Nothing_moves_out_of_a_final_status_and_every_refusal_is_explained` |
 
-82 tests run on every push in GitHub Actions, the database ones against a real PostgreSQL 16. CI also runs a [load test](#load-test) against the API on PostgreSQL, smoke-tests the container and the `docker compose` stack by following the getting-started guide, and publishes the image.
+87 tests run on every push in GitHub Actions, the database ones against a real PostgreSQL 16. CI also runs a [load test](#load-test) against the API on PostgreSQL, smoke-tests the container and the `docker compose` stack by following the getting-started guide, and publishes the image.
 
 ## Run it
 
@@ -53,9 +53,10 @@ Send the same request again and you get the same order back, with `Idempotent-Re
 |---|---|---|
 | `POST` | `/v1/orders` | Place an order. Requires `Idempotency-Key`. Allocates every line, or backorders the whole order. |
 | `GET` | `/v1/orders`, `/v1/orders/{id}` | List (filter with `?status=`) or read one, with an `ETag`. |
-| `POST` | `/v1/orders/{id}/pick`, `pack`, `ship`, `cancel` | Move the order one step. Optional `If-Match`. Cancelling releases stock to the oldest waiting backorders. |
+| `POST` | `/v1/orders/{id}/pick`, `pack`, `ship`, `cancel` | Move the order one step. Optional `If-Match`. Ship can record the carrier, tracking number and packages. Cancelling releases stock to the oldest waiting backorders. |
 | `GET` | `/v1/inventory`, `/v1/inventory/{sku}` | On hand, reserved and available. |
 | `PUT` | `/v1/inventory/{sku}` | Add a SKU, or rename one. |
+| `GET` | `/v1/inventory/{sku}/movements` | The SKU's stock history: every allocation, release, shipment, restock and adjustment, with who made it and the stock after it. |
 | `POST` | `/v1/inventory/{sku}/restock` | Receive stock and allocate waiting backorders, oldest first. |
 | `POST` | `/v1/inventory/{sku}/adjust` | Correct on-hand stock after a count, damage or loss, with a reason. Can't take away units promised to orders. |
 | `POST` | `/v1/webhooks` | Subscribe a URL to order events, signed with HMAC-SHA256. |

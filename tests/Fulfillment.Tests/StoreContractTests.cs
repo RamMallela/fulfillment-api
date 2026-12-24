@@ -168,6 +168,64 @@ public static class StoreContract
     }
 }
 
+public static class HistoryContract
+{
+    public static async Task Every_stock_change_is_in_the_history_and_the_totals_add_up(IFulfillmentStore store)
+    {
+        var clock = ManualClock.At2027();
+        var svc = new FulfillmentService(store, clock) { Actor = "warehouse-app" };
+        var before = (await store.GetInventory("MUG-CER-12"))!;
+
+        var shipped = (await svc.PlaceOrder("shop", "h1", Make.Lines(("MUG-CER-12", 2)))).Value!.Order;
+        await svc.Act(shipped.Id, OrderAction.Pick);
+        await svc.Act(shipped.Id, OrderAction.Pack);
+        var details = new ShipmentDetails("UPS", "1Z999AA10123456784", "Ground", "https://www.ups.com/track?tracknum=1Z999AA10123456784", [new Package(1200, 300, 200, 150), new Package(800)]);
+        var done = await svc.Act(shipped.Id, OrderAction.Ship, null, details);
+        Assert.True(done.Ok, done.Error?.Message);
+        await svc.Restock("MUG-CER-12", 5);
+        await svc.Adjust("mug-cer-12", -1, "dropped during count");
+        var cancelled = (await svc.PlaceOrder("shop", "h2", Make.Lines(("MUG-CER-12", 3)))).Value!.Order;
+        await svc.Act(cancelled.Id, OrderAction.Cancel);
+
+        var history = (await store.ListMovements("mug-cer-12", 100)).Reverse().ToList();
+        Assert.Equal(new[] { "allocate", "ship", "restock", "adjust", "allocate", "release" }, history.Select(m => m.Kind).ToArray());
+        Assert.Equal(new[] { shipped.Id, shipped.Id, null, null, cancelled.Id, cancelled.Id }, history.Select(m => m.OrderId).ToArray());
+        Assert.Equal("dropped during count", history[3].Note);
+        Assert.All(history, m => Assert.Equal("warehouse-app", m.Actor)); // whoever made each change
+
+        // Each entry's "after" is the previous entry's "after" plus its change, ending at today's stock.
+        var (onHand, reserved) = (before.OnHand, before.Reserved);
+        foreach (var m in history)
+        {
+            onHand += m.OnHandChange; reserved += m.ReservedChange;
+            Assert.Equal(onHand, m.OnHandAfter);
+            Assert.Equal(reserved, m.ReservedAfter);
+        }
+        var now = (await store.GetInventory("MUG-CER-12"))!;
+        Assert.Equal((now.OnHand, now.Reserved), (onHand, reserved));
+        Assert.Equal(before.OnHand - 2 + 5 - 1, now.OnHand);
+
+        // The shipment is stored on the order, packages and all.
+        var stored = (await store.GetOrder(shipped.Id))!;
+        Assert.Equal("UPS", stored.Shipment!.Carrier);
+        Assert.Equal("1Z999AA10123456784", stored.Shipment.TrackingNumber);
+        Assert.Equal(details.Packages!.ToArray(), stored.Shipment.Packages.ToArray());
+        Assert.Equal(clock.GetUtcNow(), stored.Shipment.ShippedAt);
+        Assert.Empty(await store.ListMovements("NB-A5-DOT", 10));
+    }
+
+    public static async Task A_failed_commit_leaves_no_history(IFulfillmentStore store)
+    {
+        var mug = (await store.GetInventory("MUG-CER-12"))!;
+        var c = new Changeset();
+        var next = mug with { Reserved = mug.Reserved + 1, Version = mug.Version + 1 };
+        c.Inventory.Add(new(next, mug.Version + 5)); // stale
+        c.Movements.Add(new StockMovement("mov_x", mug.Sku, "allocate", 0, 1, next.OnHand, next.Reserved, null, null, null, DateTimeOffset.UtcNow));
+        Assert.Equal(CommitStatus.Conflict, await store.Commit(c));
+        Assert.Empty(await store.ListMovements(mug.Sku, 10));
+    }
+}
+
 public sealed class InMemoryStoreContract
 {
     static IFulfillmentStore Store() => Catalog.Seeded();
@@ -179,6 +237,8 @@ public sealed class InMemoryStoreContract
     [Fact] public Task Twenty_simultaneous_retries_create_one_order() => StoreContract.Twenty_simultaneous_retries_create_one_order(Catalog.Seeded(new() { Latency = TimeSpan.FromMilliseconds(2) }));
     [Fact] public Task Restocking_allocates_backorders_oldest_first() => StoreContract.Restocking_allocates_backorders_oldest_first(Store());
     [Fact] public Task The_outbox_delivers_every_event() => StoreContract.The_outbox_delivers_every_event(Store());
+    [Fact] public Task Every_stock_change_is_in_the_history_and_the_totals_add_up() => HistoryContract.Every_stock_change_is_in_the_history_and_the_totals_add_up(Store());
+    [Fact] public Task A_failed_commit_leaves_no_history() => HistoryContract.A_failed_commit_leaves_no_history(Store());
 }
 
 /// <summary>Runs when FULFILLMENT_TEST_POSTGRES holds a connection string (CI sets it); skipped otherwise.</summary>
@@ -238,6 +298,8 @@ public sealed class PostgresStoreContract
     [PostgresFact] public Task Twenty_simultaneous_retries_create_one_order() => On(StoreContract.Twenty_simultaneous_retries_create_one_order);
     [PostgresFact] public Task Restocking_allocates_backorders_oldest_first() => On(StoreContract.Restocking_allocates_backorders_oldest_first);
     [PostgresFact] public Task The_outbox_delivers_every_event() => On(StoreContract.The_outbox_delivers_every_event);
+    [PostgresFact] public Task Every_stock_change_is_in_the_history_and_the_totals_add_up() => On(HistoryContract.Every_stock_change_is_in_the_history_and_the_totals_add_up);
+    [PostgresFact] public Task A_failed_commit_leaves_no_history() => On(HistoryContract.A_failed_commit_leaves_no_history);
 
     [PostgresFact]
     public async Task Two_dispatchers_never_claim_the_same_delivery()

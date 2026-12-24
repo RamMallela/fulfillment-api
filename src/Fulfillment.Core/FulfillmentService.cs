@@ -80,7 +80,11 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
             if (short_.Count == 0)
             {
                 foreach (var (line, item) in merged.Zip(items))
-                    changes.Inventory.Add(new(item with { Reserved = item.Reserved + line.Quantity, Version = item.Version + 1 }, item.Version));
+                {
+                    var next = item with { Reserved = item.Reserved + line.Quantity, Version = item.Version + 1 };
+                    changes.Inventory.Add(new(next, item.Version));
+                    Record(changes, item, next, "allocate", now, id, actor: Actor ?? clientId);
+                }
                 order = order.With(OrderStatus.Allocated, now);
             }
             else
@@ -111,8 +115,20 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
     /// Picks, packs, ships or cancels. With expectedVersion (from an If-Match header), the action only
     /// happens if nobody has changed the order since the caller last read it.
     /// </summary>
-    public async Task<Result<Order>> Act(string orderId, OrderAction action, long? expectedVersion = null, CancellationToken ct = default)
+    public Task<Result<Order>> Act(string orderId, OrderAction action, long? expectedVersion = null, CancellationToken ct = default) =>
+        Act(orderId, action, expectedVersion, null, ct);
+
+    /// <summary>Moves an order one step. Shipping can carry the carrier, tracking number and packages.</summary>
+    public async Task<Result<Order>> Act(string orderId, OrderAction action, long? expectedVersion, ShipmentDetails? shipment, CancellationToken ct = default)
     {
+        if (shipment is not null)
+        {
+            if (action != OrderAction.Ship)
+                return Result<Order>.Fail(ErrorKind.Validation, "Only shipping takes shipment details.", new Dictionary<string, string[]> { ["shipment"] = [$"Send shipment details with ship, not {action.ToString().ToLowerInvariant()}."] });
+            var problems = ValidateShipment(shipment);
+            if (problems.Count > 0) return Result<Order>.Fail(ErrorKind.Validation, "The shipment details aren't valid.", problems);
+        }
+
         using var activity = Telemetry.Source.StartActivity("Act");
         activity?.SetTag("order.id", orderId);
         activity?.SetTag("order.action", action.ToString());
@@ -134,13 +150,19 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
                 foreach (var line in order.Lines)
                 {
                     var item = await store.GetInventory(line.Sku, ct) ?? throw new InvalidOperationException($"SKU {line.Sku} vanished.");
-                    var next = action == OrderAction.Ship
+                    var next = (action == OrderAction.Ship
                         ? item with { OnHand = item.OnHand - line.Quantity, Reserved = item.Reserved - line.Quantity }
-                        : item with { Reserved = item.Reserved - line.Quantity };
-                    changes.Inventory.Add(new(next with { Version = item.Version + 1 }, item.Version));
+                        : item with { Reserved = item.Reserved - line.Quantity }) with { Version = item.Version + 1 };
+                    changes.Inventory.Add(new(next, item.Version));
+                    Record(changes, item, next, action == OrderAction.Ship ? "ship" : "release", now, order.Id);
                 }
             }
             var updated = order.With(to, now) with { Version = order.Version + 1 };
+            if (action == OrderAction.Ship && shipment is not null)
+                updated = updated with
+                {
+                    Shipment = new Shipment(shipment.Carrier.Trim(), shipment.TrackingNumber.Trim(), shipment.Service?.Trim(), shipment.TrackingUrl?.Trim(), shipment.Packages ?? [], now),
+                };
             changes.Orders.Add(new(updated, order.Version));
             await Raise(changes, updated, now, ct);
 
@@ -169,7 +191,9 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
             var item = await store.GetInventory(sku, ct);
             if (item is null) return Result<RestockResult>.Fail(ErrorKind.NotFound, $"There's no SKU '{sku}'.");
             var changes = new Changeset();
-            changes.Inventory.Add(new(item with { OnHand = item.OnHand + quantity, Version = item.Version + 1 }, item.Version));
+            var restocked = item with { OnHand = item.OnHand + quantity, Version = item.Version + 1 };
+            changes.Inventory.Add(new(restocked, item.Version));
+            Record(changes, item, restocked, "restock", clock.GetUtcNow());
             if (await store.Commit(changes, ct) == CommitStatus.Committed)
             {
                 var allocated = await AllocateBackorders(sku, ct);
@@ -201,7 +225,11 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
                 var now = clock.GetUtcNow();
                 var changes = new Changeset();
                 foreach (var (line, item) in order.Lines.Zip(items))
-                    changes.Inventory.Add(new(item with { Reserved = item.Reserved + line.Quantity, Version = item.Version + 1 }, item.Version));
+                {
+                    var next = item with { Reserved = item.Reserved + line.Quantity, Version = item.Version + 1 };
+                    changes.Inventory.Add(new(next, item.Version));
+                    Record(changes, item, next, "allocate", now, order.Id, "Backorder filled");
+                }
                 var updated = order.With(OrderStatus.Allocated, now, "Stock arrived") with { Version = order.Version + 1 };
                 changes.Orders.Add(new(updated, order.Version));
                 await Raise(changes, updated, now, ct);
@@ -305,6 +333,35 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
             p["shipTo.country"] = ["Use a two-letter country code, like US or IN."];
     }
 
+    /// <summary>Who is making changes through this service, recorded in the stock history (the API sets the calling client).</summary>
+    public string? Actor { get; init; }
+
+    void Record(Changeset c, InventoryItem before, InventoryItem after, string kind, DateTimeOffset now, string? orderId = null, string? note = null, string? actor = null) =>
+        c.Movements.Add(new StockMovement("mov_" + Guid.CreateVersion7().ToString("N"), after.Sku, kind,
+            after.OnHand - before.OnHand, after.Reserved - before.Reserved, after.OnHand, after.Reserved, orderId, note, actor ?? Actor, now));
+
+    static Dictionary<string, string[]> ValidateShipment(ShipmentDetails d)
+    {
+        var p = new Dictionary<string, string[]>();
+        if (string.IsNullOrWhiteSpace(d.Carrier)) p["shipment.carrier"] = ["Name the carrier (for example UPS, FedEx, USPS, DHL)."];
+        else if (d.Carrier.Length > 50) p["shipment.carrier"] = ["Keep the carrier to 50 characters."];
+        if (string.IsNullOrWhiteSpace(d.TrackingNumber)) p["shipment.trackingNumber"] = ["Give the tracking number (or the carrier's reference)."];
+        else if (d.TrackingNumber.Length > 100) p["shipment.trackingNumber"] = ["Keep the tracking number to 100 characters."];
+        if (d.Service is { Length: > 50 }) p["shipment.service"] = ["Keep the service to 50 characters."];
+        if (d.TrackingUrl is { } url && (url.Length > 500 || !Uri.TryCreate(url, UriKind.Absolute, out var u) || (u.Scheme != Uri.UriSchemeHttps && u.Scheme != Uri.UriSchemeHttp)))
+            p["shipment.trackingUrl"] = ["Use a full http(s) link, up to 500 characters."];
+        if (d.Packages is { Count: > 100 }) p["shipment.packages"] = ["At most 100 packages per shipment."];
+        else if (d.Packages is { } packages)
+            for (var i = 0; i < packages.Count; i++)
+            {
+                var k = packages[i];
+                if (k.WeightGrams is < 1 or > 2_000_000) p[$"shipment.packages[{i}].weightGrams"] = ["Weight is in grams, between 1 and 2,000,000."];
+                foreach (var (name, v) in new[] { ("lengthMm", k.LengthMm), ("widthMm", k.WidthMm), ("heightMm", k.HeightMm) })
+                    if (v is < 1 or > 10_000) p[$"shipment.packages[{i}].{name}"] = ["Sizes are in millimetres, between 1 and 10,000."];
+            }
+        return p;
+    }
+
     /* ---------- Products and stock corrections ---------- */
 
     /// <summary>A SKU: letters, digits, dots, dashes and underscores, starting with a letter or digit.</summary>
@@ -356,7 +413,9 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
                 return Result<RestockResult>.Fail(ErrorKind.InvalidTransition,
                     $"{item.Sku} has {item.OnHand} on hand and {item.Reserved} promised to orders, so on-hand can't go below {item.Reserved}. Cancel or ship those orders first.");
             var changes = new Changeset();
-            changes.Inventory.Add(new(item with { OnHand = onHand, Version = item.Version + 1 }, item.Version));
+            var adjusted = item with { OnHand = onHand, Version = item.Version + 1 };
+            changes.Inventory.Add(new(adjusted, item.Version));
+            Record(changes, item, adjusted, "adjust", clock.GetUtcNow(), note: reason.Trim());
             if (await store.Commit(changes, ct) == CommitStatus.Committed)
             {
                 var allocated = delta > 0 ? await AllocateBackorders(item.Sku, ct) : Array.Empty<Order>();

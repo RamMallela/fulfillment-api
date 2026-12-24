@@ -18,6 +18,8 @@ public sealed class Changeset
     public List<Versioned<Order>> Orders { get; } = [];
     public List<OrderEvent> Events { get; } = [];
     public List<Delivery> Deliveries { get; } = [];
+    /// <summary>The stock history entries for this commit's inventory changes. Insert-only.</summary>
+    public List<StockMovement> Movements { get; } = [];
     /// <summary>Insert-only: the commit fails if a record with this client and key already exists.</summary>
     public IdempotencyRecord? Idempotency { get; set; }
 }
@@ -45,6 +47,8 @@ public interface IFulfillmentStore
     Task<IReadOnlyList<OrderEvent>> ListEvents(int limit, CancellationToken ct = default);
     Task<OrderEvent?> GetEvent(string id, CancellationToken ct = default);
     Task<IReadOnlyList<Delivery>> ListDeliveries(int limit, CancellationToken ct = default);
+    /// <summary>A SKU's stock history, newest first.</summary>
+    Task<IReadOnlyList<StockMovement>> ListMovements(string sku, int limit, CancellationToken ct = default);
     /// <summary>Pending deliveries whose next attempt is due, oldest first.</summary>
     Task<IReadOnlyList<Delivery>> DueDeliveries(DateTimeOffset now, int max, CancellationToken ct = default);
     Task UpdateDelivery(Delivery delivery, CancellationToken ct = default);
@@ -76,6 +80,7 @@ public sealed class InMemoryStore(InMemoryStoreOptions? options = null) : IFulfi
     readonly List<WebhookSubscription> _subscriptions = [];
     readonly List<OrderEvent> _events = [];
     readonly Dictionary<string, Delivery> _deliveries = [];
+    readonly List<StockMovement> _movements = [];
     long _nextOrder = 10000;
 
     public InMemoryStoreOptions Options => _opt;
@@ -152,6 +157,7 @@ public sealed class InMemoryStore(InMemoryStoreOptions? options = null) : IFulfi
             foreach (var (order, _) in changes.Orders) _orders[order.Id] = order;
             _events.AddRange(changes.Events);
             foreach (var d in changes.Deliveries) _deliveries[d.Id] = d;
+            _movements.AddRange(changes.Movements);
             if (changes.Idempotency is { } r) _idempotency[(r.ClientId, r.Key)] = r;
             return CommitStatus.Committed;
         }
@@ -178,6 +184,12 @@ public sealed class InMemoryStore(InMemoryStoreOptions? options = null) : IFulfi
     public Task<OrderEvent?> GetEvent(string id, CancellationToken ct = default)
     {
         lock (_gate) return Task.FromResult(_events.FirstOrDefault(e => e.Id == id));
+    }
+
+    public Task<IReadOnlyList<StockMovement>> ListMovements(string sku, int limit, CancellationToken ct = default)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<StockMovement>>(Enumerable.Reverse(_movements).Where(m => string.Equals(m.Sku, sku, StringComparison.OrdinalIgnoreCase)).Take(limit).ToList());
     }
 
     public Task<IReadOnlyList<Delivery>> ListDeliveries(int limit, CancellationToken ct = default)

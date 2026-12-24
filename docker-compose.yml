@@ -12,7 +12,9 @@ services:
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fulfillment}
       POSTGRES_DB: fulfillment
-    ports: ["127.0.0.1:5432:5432"]
+    # Only reachable from this machine. The API doesn't need it (it talks to the database inside Docker);
+    # it's for your own tools and the database tests. Change POSTGRES_PORT if 5432 is taken.
+    ports: ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     restart: unless-stopped
     healthcheck:

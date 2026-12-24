@@ -22,6 +22,8 @@ docker compose up -d
 curl http://localhost:8080/health/ready      # Healthy
 ```
 
+If it fails with "port is already allocated" or "address already in use" for 5432, another PostgreSQL is running on this machine. Set `POSTGRES_PORT=5433` in `.env` and run `docker compose up -d` again.
+
 The API creates its tables on first start. In production, put it behind a reverse proxy that terminates HTTPS (Caddy, nginx, or your load balancer): API keys must never travel over plain HTTP.
 
 The examples below use these shell variables:
@@ -150,12 +152,27 @@ The warehouse then moves it along. Each step is one call:
 ```bash
 curl -X POST $API/v1/orders/ORD-10001/pick -H "$KEY"
 curl -X POST $API/v1/orders/ORD-10001/pack -H "$KEY"
-curl -X POST $API/v1/orders/ORD-10001/ship -H "$KEY"
+curl -X POST $API/v1/orders/ORD-10001/ship -H "$KEY" -H "$JSON" \
+  -d '{"carrier": "UPS", "service": "Ground", "trackingNumber": "1Z999AA10123456784",
+       "trackingUrl": "https://www.ups.com/track?tracknum=1Z999AA10123456784",
+       "packages": [{"weightGrams": 1200, "lengthMm": 300, "widthMm": 200, "heightMm": 150}]}'
 ```
+
+The shipment details are optional, and are stored on the order as `shipment`. The `order.shipped` webhook carries the whole order, tracking number included, so the brand's shop can email the customer straight away.
 
 `cancel` works until the order ships, and releases its stock. Moves that make no sense, like shipping before packing, are refused with 409 and an explanation. To make sure nobody else changed the order since you looked at it, send the `ETag` from `GET /v1/orders/{id}` as `If-Match`: a stale copy is refused with 412.
 
-## 6. When something goes wrong
+## 6. Answer "where did those units go?"
+
+Every change to a SKU's stock is recorded the moment it happens, in the same database transaction: allocations to orders, releases from cancelled orders, shipments, restocks and adjustments. Each entry has the order or reason, the client that made it, and the stock afterwards.
+
+```bash
+curl "$API/v1/inventory/TENT-2P/movements?limit=20" -H "$KEY"
+```
+
+Entries are never edited or deleted, so this is the record to check when counts are disputed.
+
+## 7. When something goes wrong
 
 Every error is a JSON problem document with a `type` that links to [errors.md](errors.md), a plain-language `detail`, and a `traceId` to find the request in the logs. Two to handle in every client:
 
@@ -168,7 +185,7 @@ Every error is a JSON problem document with a `type` that links to [errors.md](e
 - **Keep the admin key out of reach.** It's only needed for onboarding, so keep it in a secret manager, not in scripts. Anyone with it can create keys for any tenant.
 - **Back up PostgreSQL**, for example a nightly `pg_dump` kept off the server, and test restoring it. Each tenant is a schema, so one tenant can be dumped or restored on its own (`pg_dump --schema=t_acme_outdoor`).
 - **Run two or more API instances** behind the load balancer for zero-downtime updates. They share the database safely: webhook deliveries are claimed so no two instances send the same one at once.
-- **Pin the image version** (`ghcr.io/rammallela/fulfillment-api:0.4.0`, not `latest`) and read [CHANGELOG.md](../CHANGELOG.md) before upgrading. Schema changes are applied automatically at startup as numbered migrations.
+- **Pin the image version** (`ghcr.io/rammallela/fulfillment-api:0.5.0`, not `latest`) and read [CHANGELOG.md](../CHANGELOG.md) before upgrading. Schema changes are applied automatically at startup as numbered migrations.
 - **Watch `/health/ready`** from your monitoring. It fails if the database stops answering or the webhook dispatcher stalls.
 
 Every setting is listed in [configuration.md](configuration.md). The full API reference is at [rammallela.github.io/fulfillment-api/api](https://rammallela.github.io/fulfillment-api/api/).

@@ -97,9 +97,15 @@ jobs:
           K="Authorization: Bearer $KEY"
           curl -sf -X PUT localhost:8080/v1/inventory/TENT-2P -H "$K" -H "$J" -d '{"name":"Two-person tent"}'
           curl -sf -X POST localhost:8080/v1/inventory/TENT-2P/restock -H "$K" -H "$J" -d '{"quantity":10}'
-          curl -sf -X POST localhost:8080/v1/orders -H "$K" -H "$J" -H 'Idempotency-Key: compose-1' \
-            -d '{"lines":[{"sku":"TENT-2P","quantity":2}],"reference":"#1001"}' | grep '"status":"allocated"'
-          docker compose exec -T db psql -U postgres -d fulfillment -tAc "select reserved from t_acme_outdoor.inventory where sku = 'TENT-2P'" | grep -x 2
+          ORDER=$(curl -sf -X POST localhost:8080/v1/orders -H "$K" -H "$J" -H 'Idempotency-Key: compose-1' \
+            -d '{"lines":[{"sku":"TENT-2P","quantity":2}],"reference":"#1001"}' | tee /dev/stderr | jq -r 'select(.status == "allocated") | .id')
+          test -n "$ORDER"
+          curl -sf -X POST localhost:8080/v1/orders/$ORDER/pick -H "$K"
+          curl -sf -X POST localhost:8080/v1/orders/$ORDER/pack -H "$K"
+          curl -sf -X POST localhost:8080/v1/orders/$ORDER/ship -H "$K" -H "$J" -d '{"carrier":"UPS","trackingNumber":"1Z999AA10123456784","packages":[{"weightGrams":1200}]}' \
+            | jq -e '.shipment.trackingNumber == "1Z999AA10123456784"'
+          curl -sf localhost:8080/v1/inventory/TENT-2P/movements -H "$K" | jq -e '[.[].kind] == ["ship","allocate","restock"]'
+          docker compose exec -T db psql -U postgres -d fulfillment -tAc "select on_hand, reserved from t_acme_outdoor.inventory where sku = 'TENT-2P'" | grep -x '8|0'
           # Docker's own health check (the image runs the API's --healthcheck) turns healthy too.
           for i in $(seq 1 40); do [ "$(docker inspect --format '{{.State.Health.Status}}' $(docker compose ps -q api))" = healthy ] && break; sleep 1; done
           docker inspect --format '{{.State.Health.Status}}' $(docker compose ps -q api) | grep -x healthy

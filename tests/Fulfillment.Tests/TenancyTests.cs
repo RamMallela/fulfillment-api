@@ -138,7 +138,7 @@ public sealed class PostgresDirectoryContract
             await ((PostgresStore)again.StoreFor("acme-outdoor")).Ping();
         }
         Assert.Equal(store, await Count("SELECT count(*) FROM t_acme_outdoor.schema_migrations"));
-        Assert.Equal(2, store);
+        Assert.Equal(3, store);
     });
 }
 
@@ -214,6 +214,14 @@ public sealed class ApiKeyTests
         var id = (await TestApi.Body(placed)).GetProperty("id").GetString();
 
         Assert.Equal(HttpStatusCode.OK, (await api.Http.SendAsync(Req(HttpMethod.Get, $"/v1/orders/{id}", acme))).StatusCode);
+        // Without an X-Client-Id, the stock history names the key that made the change by its visible prefix.
+        using (var bare = new HttpClient { BaseAddress = api.Http.BaseAddress })
+            (await bare.SendAsync(Req(HttpMethod.Post, "/v1/inventory/TENT-2P/restock", acme, new { quantity = 1 }))).EnsureSuccessStatusCode();
+        var history = await TestApi.Body(await api.Http.SendAsync(Req(HttpMethod.Get, "/v1/inventory/TENT-2P/movements", acme)));
+        Assert.Equal("restock", history[0].GetProperty("kind").GetString());
+        Assert.Equal(acme[..10], history[0].GetProperty("actor").GetString());
+        Assert.Equal("tests", history[1].GetProperty("actor").GetString()); // the order, sent with X-Client-Id: tests
+        Assert.Equal(HttpStatusCode.NotFound, (await api.Http.SendAsync(Req(HttpMethod.Get, $"/v1/orders/{id}", birch))).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await api.Http.SendAsync(Req(HttpMethod.Get, $"/v1/orders/{id}", birch))).StatusCode);
         Assert.Equal(0, (await TestApi.Body(await api.Http.SendAsync(Req(HttpMethod.Get, "/v1/inventory", birch)))).GetArrayLength());
         Assert.Equal(1, (await TestApi.Body(await api.Http.SendAsync(Req(HttpMethod.Get, "/v1/inventory", acme)))).GetArrayLength());
@@ -248,6 +256,38 @@ public sealed class ApiKeyTests
 /// <summary>Products, stock corrections and order details, through the API.</summary>
 public sealed class CatalogAndOrderDetailTests
 {
+    [Fact]
+    public async Task Shipping_records_the_carrier_and_tracking_and_the_history_shows_it()
+    {
+        await using var api = await TestApi.Start();
+        var id = (await TestApi.Body(await api.PlaceOrder("s-1", ("MUG-CER-12", 2)))).GetProperty("id").GetString();
+        Assert.Equal(HttpStatusCode.BadRequest, (await api.Http.PostAsJsonAsync($"/v1/orders/{id}/pick", new { carrier = "UPS", trackingNumber = "1Z" })).StatusCode);
+        (await api.Http.PostAsync($"/v1/orders/{id}/pick", null)).EnsureSuccessStatusCode();
+        (await api.Http.PostAsync($"/v1/orders/{id}/pack", null)).EnsureSuccessStatusCode();
+
+        var bad = await api.Http.PostAsJsonAsync($"/v1/orders/{id}/ship", new { carrier = "UPS", trackingNumber = "", trackingUrl = "javascript:alert(1)", packages = new[] { new { weightGrams = 0 } } });
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        var errors = (await TestApi.Body(bad)).GetProperty("errors");
+        foreach (var f in new[] { "shipment.trackingNumber", "shipment.trackingUrl", "shipment.packages[0].weightGrams" }) Assert.True(errors.TryGetProperty(f, out _), f);
+
+        var shipped = await api.Http.PostAsJsonAsync($"/v1/orders/{id}/ship", new
+        {
+            carrier = "UPS", service = "Ground", trackingNumber = "1Z999AA10123456784",
+            trackingUrl = "https://www.ups.com/track?tracknum=1Z999AA10123456784",
+            packages = new[] { new { weightGrams = 1200, lengthMm = 300, widthMm = 200, heightMm = 150 } },
+        });
+        Assert.Equal(HttpStatusCode.OK, shipped.StatusCode);
+        var shipment = (await TestApi.Body(shipped)).GetProperty("shipment");
+        Assert.Equal("1Z999AA10123456784", shipment.GetProperty("trackingNumber").GetString());
+        Assert.Equal(1200, shipment.GetProperty("packages")[0].GetProperty("weightGrams").GetInt32());
+
+        var history = await TestApi.Body(await api.Http.GetAsync("/v1/inventory/mug-cer-12/movements"));
+        Assert.Equal("ship", history[0].GetProperty("kind").GetString());
+        Assert.Equal(-2, history[0].GetProperty("onHandChange").GetInt32());
+        Assert.Equal("allocate", history[1].GetProperty("kind").GetString());
+        Assert.Equal("tests", history[0].GetProperty("actor").GetString());
+    }
+
     [Fact]
     public async Task Skus_are_created_renamed_and_validated()
     {
