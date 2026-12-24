@@ -48,6 +48,7 @@ jobs:
       Fulfillment__RateLimit__PerSecond: "1000000"
       Fulfillment__RateLimit__Burst: "1000000"
       Logging__LogLevel__Default: Warning
+      Fulfillment__Auth__AdminKey: ci-admin-key-0123456789abcdefghijklmnop
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -60,34 +61,67 @@ jobs:
           ConnectionStrings__Fulfillment="Host=localhost;Username=postgres;Password=postgres;Database=fulfillment;Maximum Pool Size=50" \
             dotnet out/api/Fulfillment.Api.dll --urls http://localhost:8080 &
           for i in $(seq 1 60); do curl -sf localhost:8080/health/ready && break; sleep 1; done
-          dotnet run --project tools/Fulfillment.LoadTest -c Release --no-build -- --url http://localhost:8080 --seconds 30 --clients 32 --label PostgreSQL
+          dotnet run --project tools/Fulfillment.LoadTest -c Release --no-build -- --url http://localhost:8080 --seconds 30 --clients 32 --label PostgreSQL --admin-key "$Fulfillment__Auth__AdminKey"
       - name: Load test in memory
         run: |
           dotnet out/api/Fulfillment.Api.dll --urls http://localhost:8081 &
           for i in $(seq 1 60); do curl -sf localhost:8081/health/ready && break; sleep 1; done
-          dotnet run --project tools/Fulfillment.LoadTest -c Release --no-build -- --url http://localhost:8081 --seconds 30 --clients 32 --label "in-memory"
+          dotnet run --project tools/Fulfillment.LoadTest -c Release --no-build -- --url http://localhost:8081 --seconds 30 --clients 32 --label "in-memory" --admin-key "$Fulfillment__Auth__AdminKey"
 
   docker:
     needs: test
     runs-on: ubuntu-latest
+    env:
+      FULFILLMENT_ADMIN_KEY: ci-admin-key-0123456789abcdefghijklmnop
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t fulfillment-api .
-      - name: Smoke test the container
+      - name: Smoke test the container (open demo mode)
         run: |
-          docker run -d -p 8080:8080 --name api fulfillment-api
+          docker run -d -p 8080:8080 -e Fulfillment__Auth__Mode=Open --name api fulfillment-api
           for i in $(seq 1 30); do curl -sf localhost:8080/health/ready && break; sleep 1; done
           curl -sf localhost:8080/health/ready
           curl -sf -X POST localhost:8080/v1/orders -H 'Content-Type: application/json' -H 'Idempotency-Key: smoke-1' \
             -d '{"lines":[{"sku":"MUG-CER-12","quantity":2}]}' | grep '"status":"allocated"'
           curl -sf localhost:8080/openapi/v1.json | grep '"/v1/orders"'
           docker rm -f api
-      - name: Smoke test docker compose (API and PostgreSQL)
+      - name: Smoke test docker compose (API keys and PostgreSQL), following docs/getting-started.md
         run: |
-          docker compose up -d --build
+          FULFILLMENT_IMAGE=fulfillment-api:ci docker compose up -d --build
           for i in $(seq 1 60); do curl -sf localhost:8080/health/ready && break; sleep 1; done
           curl -sf localhost:8080/ | grep '"storage":"postgres"'
-          curl -sf -X POST localhost:8080/v1/orders -H 'Content-Type: application/json' -H 'Idempotency-Key: compose-1' \
-            -d '{"lines":[{"sku":"MUG-CER-12","quantity":2}]}' | grep '"status":"allocated"'
-          docker compose exec -T db psql -U postgres -d fulfillment -tAc "select reserved from inventory where sku = 'MUG-CER-12'" | grep -x 2
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/v1/inventory)" = 401
+          A="Authorization: Bearer $FULFILLMENT_ADMIN_KEY"; J='Content-Type: application/json'
+          curl -sf -X POST localhost:8080/admin/tenants -H "$A" -H "$J" -d '{"id":"acme-outdoor","name":"Acme Outdoor"}'
+          KEY=$(curl -sf -X POST localhost:8080/admin/tenants/acme-outdoor/keys -H "$A" -H "$J" -d '{"name":"smoke"}' | jq -r .secret)
+          K="Authorization: Bearer $KEY"
+          curl -sf -X PUT localhost:8080/v1/inventory/TENT-2P -H "$K" -H "$J" -d '{"name":"Two-person tent"}'
+          curl -sf -X POST localhost:8080/v1/inventory/TENT-2P/restock -H "$K" -H "$J" -d '{"quantity":10}'
+          curl -sf -X POST localhost:8080/v1/orders -H "$K" -H "$J" -H 'Idempotency-Key: compose-1' \
+            -d '{"lines":[{"sku":"TENT-2P","quantity":2}],"reference":"#1001"}' | grep '"status":"allocated"'
+          docker compose exec -T db psql -U postgres -d fulfillment -tAc "select reserved from t_acme_outdoor.inventory where sku = 'TENT-2P'" | grep -x 2
+          # Docker's own health check (the image runs the API's --healthcheck) turns healthy too.
+          for i in $(seq 1 40); do [ "$(docker inspect --format '{{.State.Health.Status}}' $(docker compose ps -q api))" = healthy ] && break; sleep 1; done
+          docker inspect --format '{{.State.Health.Status}}' $(docker compose ps -q api) | grep -x healthy
           docker compose down -v
+
+  publish:
+    # Publishes the image to GitHub's container registry after every green build of main:
+    # ghcr.io/rammallela/fulfillment-api:latest and :<version> from Directory.Build.props.
+    needs: [test, load, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push
+        run: |
+          VERSION=$(grep -oP '(?<=<Version>)[^<]+' Directory.Build.props)
+          IMAGE=ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"
+          echo "Published \`$IMAGE:$VERSION\` and \`:latest\`" >> "$GITHUB_STEP_SUMMARY"

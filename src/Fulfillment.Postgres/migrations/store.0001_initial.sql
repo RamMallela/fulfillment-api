@@ -1,4 +1,5 @@
--- Fulfillment API schema, applied at startup by PostgresStore. Every statement is safe to run again.
+-- Migration 1: the tables for one tenant. Applied in that tenant schema by PostgresStore.
+-- Every statement is safe to run again, so databases created before migrations existed upgrade cleanly.
 -- Concurrency is handled by version columns checked in UPDATE ... WHERE version = expected, so
 -- transactions run at the default READ COMMITTED level and never hold locks across a request.
 

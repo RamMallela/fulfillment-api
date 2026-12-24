@@ -1,6 +1,8 @@
 # Fulfillment API
 
-An order-fulfillment service in ASP.NET Core on .NET 10 and PostgreSQL: it takes orders, reserves stock, moves each order through picking, packing and shipping, and tells client systems about every change by signed webhook.
+An order-fulfillment service for warehouses and 3PLs, in ASP.NET Core on .NET 10 and PostgreSQL. It takes orders, reserves stock, moves each order through picking, packing and shipping, and tells client systems about every change by signed webhook. A 3PL can run it for many brands at once: each brand is a tenant with its own data and API keys.
+
+**[Getting started](docs/getting-started.md)** · **[API reference](https://rammallela.github.io/fulfillment-api/api/)** · **[Configuration](docs/configuration.md)** · **[Security](SECURITY.md)** · **[Support and pilots](SUPPORT.md)** · **[Changelog](CHANGELOG.md)**
 
 **[Open the control room](https://rammallela.github.io/fulfillment-api/)**, a live page that runs this engine in your browser (compiled to WebAssembly) and lets you break it: send 50 orders at once for 10 lamps, lose a response and retry, crash the process mid-change, take the webhook receiver down. Each experiment has a switch that turns its safeguard off, so you can watch what goes wrong without it.
 
@@ -16,19 +18,26 @@ What it's really about is staying correct when things go wrong, which is where r
 | **No acting on stale data.** Two people looking at the same order can't both act on it. | Responses carry an `ETag` with the order's version; send it as `If-Match` and a stale action gets `412`. | `If_match_protects_against_acting_on_a_stale_read...` |
 | **Clear refusals.** Shipping before packing, cancelling after shipping. | The lifecycle is a table, and every refusal explains what's possible instead, as RFC 9457 problem details. | `Nothing_moves_out_of_a_final_status_and_every_refusal_is_explained` |
 
-65 tests run on every push in GitHub Actions, the database ones against a real PostgreSQL 16. CI also runs a [load test](#load-test) against the API on PostgreSQL, and builds and smoke-tests the container and the `docker compose` stack.
+82 tests run on every push in GitHub Actions, the database ones against a real PostgreSQL 16. CI also runs a [load test](#load-test) against the API on PostgreSQL, smoke-tests the container and the `docker compose` stack by following the getting-started guide, and publishes the image.
 
-## Try it
+## Run it
 
-With Docker, the API and PostgreSQL together:
+For a real deployment, with PostgreSQL, tenants and API keys, follow **[getting started](docs/getting-started.md)**. In short:
 
 ```bash
-docker compose up --build
+cp .env.example .env        # set FULFILLMENT_ADMIN_KEY and the database password
+docker compose up -d        # API on http://localhost:8080, image ghcr.io/rammallela/fulfillment-api
 ```
 
-Or with the [.NET 10 SDK](https://dotnet.microsoft.com/download): `dotnet run --project src/Fulfillment.Api`. Without a connection string it keeps everything in memory; set `ConnectionStrings__Fulfillment` to use PostgreSQL. The tables are created on first start.
+Then create a tenant and a key with the admin API, add products, receive stock and place orders.
 
-Then place an order. The service starts with a small catalog; the desk lamp has only 10 units.
+To just try it, run a single-tenant demo with no keys and a small sample catalog (data is kept in memory):
+
+```bash
+docker run -p 8080:8080 -e Fulfillment__Auth__Mode=Open ghcr.io/rammallela/fulfillment-api
+```
+
+Or, with the [.NET 10 SDK](https://dotnet.microsoft.com/download): `Fulfillment__Auth__Mode=Open dotnet run --project src/Fulfillment.Api`. Then place an order. The desk lamp has only 10 units.
 
 ```bash
 curl -i -X POST localhost:8080/v1/orders \
@@ -46,11 +55,16 @@ Send the same request again and you get the same order back, with `Idempotent-Re
 | `GET` | `/v1/orders`, `/v1/orders/{id}` | List (filter with `?status=`) or read one, with an `ETag`. |
 | `POST` | `/v1/orders/{id}/pick`, `pack`, `ship`, `cancel` | Move the order one step. Optional `If-Match`. Cancelling releases stock to the oldest waiting backorders. |
 | `GET` | `/v1/inventory`, `/v1/inventory/{sku}` | On hand, reserved and available. |
+| `PUT` | `/v1/inventory/{sku}` | Add a SKU, or rename one. |
 | `POST` | `/v1/inventory/{sku}/restock` | Receive stock and allocate waiting backorders, oldest first. |
+| `POST` | `/v1/inventory/{sku}/adjust` | Correct on-hand stock after a count, damage or loss, with a reason. Can't take away units promised to orders. |
 | `POST` | `/v1/webhooks` | Subscribe a URL to order events, signed with HMAC-SHA256. |
 | `GET` | `/v1/events`, `/v1/deliveries` | The event log, and each delivery's attempts and last error. |
 | `GET` | `/v1/stats` | Orders by status, races retried, retries replayed, webhook outcomes. |
-| `GET` | `/health/live`, `/health/ready` | Liveness, and readiness (fails if the outbox dispatcher stalls). |
+| `GET` | `/health/live`, `/health/ready` | Liveness, and readiness (fails if the database stops answering or the outbox dispatcher stalls). |
+| `POST`, `GET` | `/admin/tenants`, `/admin/tenants/{id}/keys` | The operator's API, with the admin key: create tenants, issue keys (shown once), list them, and revoke them with `DELETE`. |
+
+Every `/v1` request carries a tenant's key as `Authorization: Bearer fk_...`. Orders take an optional `reference` (your own id for the order) and a `shipTo` address.
 
 The lifecycle:
 
@@ -78,7 +92,7 @@ src/Fulfillment.Browser the control room page, with the engine and lab compiled 
                         (published to GitHub Pages by .github/workflows/pages.yml)
 tools/Fulfillment.DevHost  serves the page and the lab over HTTP, for working on the page
                         without a WebAssembly build: open http://127.0.0.1:5090/?engine=http
-src/Fulfillment.Postgres  the store on PostgreSQL: Npgsql and plain SQL, schema.sql applied at startup
+src/Fulfillment.Postgres  the store and tenant directory on PostgreSQL: Npgsql, plain SQL, numbered migrations
 tools/Fulfillment.LoadTest  drives a running API over HTTP and checks the guarantees under load
 tests/                  xUnit: unit tests on the engine, one set of store tests run against both
                         stores, and end-to-end tests that start the real API and call it over HTTP
@@ -89,6 +103,8 @@ Some choices, and why:
 - **Optimistic concurrency, not locks.** Commits check versions instead of holding locks across a request. Most requests don't collide, so they never wait; the ones that do retry. It works the same way in memory and in the database, where each write is `UPDATE ... WHERE version = @expected` and a write that touches no row rolls the whole transaction back.
 - **Backoff found by the load test.** The first PostgreSQL load test had 11 of 200 buyers of a hot SKU fail: every loser retried at the same moment, so each round let one through and some ran out of attempts. Retries now wait a random time up to an exponentially growing ceiling ("full jitter"), and the same test passes with no errors.
 - **Plain SQL through Npgsql, not an ORM.** The store is a handful of statements whose exact shape matters (version checks, `ON CONFLICT DO NOTHING` for idempotency keys, a fixed lock order so commits can't deadlock), so they're written out in [PostgresStore.cs](src/Fulfillment.Postgres/PostgresStore.cs) where they can be read and reviewed.
+- **One schema per tenant, one connection pool.** Each tenant's tables live in a PostgreSQL schema of its own, and every connection is pointed at the requesting tenant's schema as it's opened. That makes isolation structural: no query can forget a `WHERE tenant_id = ...`. A tenant can be backed up, restored or deleted on its own, and the shared pool keeps connection counts flat as tenants are added. Tenants and API keys live in a separate `fulfillment` schema, and keys are stored only as SHA-256 hashes.
+- **Migrations are numbered SQL files**, applied once each, in order, inside a transaction, and recorded per schema. Upgrading is just starting the new version.
 - **Several API instances can share one database.** Each dispatcher claims due webhook deliveries with `FOR UPDATE SKIP LOCKED`, so no delivery is sent twice at once, and a claim expires if its instance dies. Schema setup takes an advisory lock, so instances starting together don't collide.
 - **Whole-order allocation.** An order is allocated completely or backordered completely, so a warehouse never starts picking an order it can't finish.
 - **The outbox over "send after save".** Sending a webhook right after saving fails silently if the process dies between the two. Writing the delivery in the same commit makes the send retryable forever.

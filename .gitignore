@@ -4,3 +4,6 @@ obj/
 .vs/
 .vscode/
 TestResults/
+
+# Local secrets
+.env

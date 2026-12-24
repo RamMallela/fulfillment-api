@@ -13,18 +13,27 @@ public sealed class DispatcherHeartbeat
 }
 
 /// <summary>Runs the outbox dispatcher in the background for the life of the app.</summary>
-public sealed partial class DispatcherWorker(IFulfillmentStore store, IWebhookSender sender, TimeProvider clock, IOptions<DispatcherSettings> settings, DispatcherHeartbeat heartbeat, ILogger<DispatcherWorker> log) : BackgroundService
+public sealed partial class DispatcherWorker(ITenantDirectory tenants, IWebhookSender sender, TimeProvider clock, IOptions<DispatcherSettings> settings, DispatcherHeartbeat heartbeat, ILogger<DispatcherWorker> log) : BackgroundService
 {
+    readonly Dictionary<string, OutboxDispatcher> _dispatchers = new(StringComparer.Ordinal);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var s = settings.Value;
-        var dispatcher = new OutboxDispatcher(store, sender, clock, new DispatcherOptions { MaxAttempts = s.MaxAttempts, BaseDelay = TimeSpan.FromMilliseconds(s.BaseDelayMs) });
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(s.IntervalMs), clock);
         do
         {
             try
             {
-                var n = await dispatcher.RunOnce(stoppingToken);
+                // One pass covers every tenant's outbox.
+                var n = 0;
+                foreach (var tenant in await tenants.ListTenants(stoppingToken))
+                {
+                    if (!_dispatchers.TryGetValue(tenant.Id, out var dispatcher))
+                        _dispatchers[tenant.Id] = dispatcher = new OutboxDispatcher(tenants.StoreFor(tenant.Id), sender, clock,
+                            new DispatcherOptions { MaxAttempts = s.MaxAttempts, BaseDelay = TimeSpan.FromMilliseconds(s.BaseDelayMs) });
+                    n += await dispatcher.RunOnce(stoppingToken);
+                }
                 if (n > 0) Sent(log, n);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -57,14 +66,14 @@ public sealed class DispatcherHealthCheck(DispatcherHeartbeat heartbeat, TimePro
     }
 }
 
-/// <summary>Ready only while the store answers: one indexed lookup, cheap enough to probe often.</summary>
-public sealed class StoreHealthCheck(IFulfillmentStore store) : IHealthCheck
+/// <summary>Ready only while the storage answers: one cheap query, fine to probe often.</summary>
+public sealed class StoreHealthCheck(ITenantDirectory tenants) : IHealthCheck
 {
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
         try
         {
-            await store.GetInventory("health-check", cancellationToken);
+            await tenants.Ping(cancellationToken);
             return HealthCheckResult.Healthy();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

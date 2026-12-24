@@ -31,6 +31,16 @@ jobs:
         run: dotnet test tests/Fulfillment.Tests -c Release
       - name: Publish the page
         run: dotnet publish src/Fulfillment.Browser -c Release -o publish
+      - name: Add the API reference
+        # Starts the API briefly to save its OpenAPI document, and publishes it with a reference page at /api/.
+        run: |
+          dotnet publish src/Fulfillment.Api -c Release -o out/api
+          Fulfillment__Auth__AdminKey=docs-only-key-0123456789abcdefghijklmnop dotnet out/api/Fulfillment.Api.dll --urls http://localhost:8090 &
+          for i in $(seq 1 60); do curl -sf localhost:8090/health/ready && break; sleep 1; done
+          mkdir -p publish/wwwroot/api
+          curl -sf localhost:8090/openapi/v1.json -o publish/wwwroot/api/openapi.json
+          grep -q '"/admin/tenants"' publish/wwwroot/api/openapi.json
+          cp docs/api-reference.html publish/wwwroot/api/index.html
       - name: Check the output
         run: |
           ls publish/wwwroot/_framework | head -40

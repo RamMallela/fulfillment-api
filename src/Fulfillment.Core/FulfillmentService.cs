@@ -30,15 +30,22 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
     /// Accepts an order and reserves its stock if every line is available, or backorders it whole.
     /// The idempotency key makes this safe to retry: the same key and request get the original response.
     /// </summary>
-    public async Task<Result<PlaceOrderResult>> PlaceOrder(string clientId, string idempotencyKey, IReadOnlyList<OrderLine> lines, CancellationToken ct = default)
+    public Task<Result<PlaceOrderResult>> PlaceOrder(string clientId, string idempotencyKey, IReadOnlyList<OrderLine> lines, CancellationToken ct = default) =>
+        PlaceOrder(clientId, idempotencyKey, new OrderRequest(lines), ct);
+
+    public async Task<Result<PlaceOrderResult>> PlaceOrder(string clientId, string idempotencyKey, OrderRequest request, CancellationToken ct = default)
     {
         using var activity = Telemetry.Source.StartActivity("PlaceOrder");
         activity?.SetTag("client.id", clientId);
 
+        var lines = request.Lines;
         var problems = Validate(idempotencyKey, lines);
+        ValidateDetails(request, problems);
         if (problems.Count > 0) return Result<PlaceOrderResult>.Fail(ErrorKind.Validation, "The order isn't valid.", problems);
         var merged = Merge(lines);
-        var hash = Hash(merged);
+        var reference = string.IsNullOrWhiteSpace(request.Reference) ? null : request.Reference.Trim();
+        var shipTo = request.ShipTo is { } a ? a with { Country = a.Country.Trim().ToUpperInvariant() } : null;
+        var hash = Hash(merged, reference, shipTo);
         string? id = null;
 
         for (var attempt = 1; attempt <= _opt.MaxAttempts; attempt++)
@@ -66,7 +73,7 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
 
             var now = clock.GetUtcNow();
             id ??= await store.NextOrderId(ct);
-            var order = new Order(id, clientId, merged, OrderStatus.Received, 1, now, [new StatusChange(OrderStatus.Received, now, null)]);
+            var order = new Order(id, clientId, merged, OrderStatus.Received, 1, now, [new StatusChange(OrderStatus.Received, now, null)], reference, shipTo);
             var changes = new Changeset();
 
             var short_ = merged.Zip(items).Where(p => p.Second.Available < p.First.Quantity).ToList();
@@ -264,6 +271,100 @@ public sealed class FulfillmentService(IFulfillmentStore store, TimeProvider clo
             .Select(g => new OrderLine(g.Key, g.Sum(l => l.Quantity)))
             .OrderBy(l => l.Sku, StringComparer.Ordinal).ToList();
 
-    static string Hash(IEnumerable<OrderLine> lines) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(";", lines.Select(l => $"{l.Sku}:{l.Quantity}")))));
+    // The request's fingerprint, so a key reused for a different order is caught. Lines-only orders hash
+    // exactly as they always have.
+    static string Hash(IEnumerable<OrderLine> lines, string? reference, Address? shipTo)
+    {
+        var text = string.Join(";", lines.Select(l => $"{l.Sku}:{l.Quantity}"));
+        if (reference is not null) text += "|ref:" + reference;
+        if (shipTo is not null) text += "|to:" + System.Text.Json.JsonSerializer.Serialize(shipTo);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+    }
+
+    static void ValidateDetails(OrderRequest r, Dictionary<string, string[]> p)
+    {
+        if (r.Reference is { Length: > 100 }) p["reference"] = ["Keep the reference to 100 characters."];
+        if (r.ShipTo is not { } a) return;
+        void Need(string field, string? value, int max)
+        {
+            if (string.IsNullOrWhiteSpace(value)) p[$"shipTo.{field}"] = ["Required."];
+            else if (value.Length > max) p[$"shipTo.{field}"] = [$"Keep it to {max} characters."];
+        }
+        void Max(string field, string? value, int max)
+        {
+            if (value is { } v && v.Length > max) p[$"shipTo.{field}"] = [$"Keep it to {max} characters."];
+        }
+        Need("name", a.Name, 200);
+        Need("line1", a.Line1, 200);
+        Max("line2", a.Line2, 200);
+        Need("city", a.City, 100);
+        Max("region", a.Region, 100);
+        Need("postalCode", a.PostalCode, 20);
+        Max("phone", a.Phone, 40);
+        if (a.Country is null || a.Country.Trim().Length != 2 || !a.Country.Trim().All(char.IsAsciiLetter))
+            p["shipTo.country"] = ["Use a two-letter country code, like US or IN."];
+    }
+
+    /* ---------- Products and stock corrections ---------- */
+
+    /// <summary>A SKU: letters, digits, dots, dashes and underscores, starting with a letter or digit.</summary>
+    public static bool IsValidSku(string sku) =>
+        sku.Length is >= 1 and <= 64 && char.IsAsciiLetterOrDigit(sku[0]) && sku.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+    /// <summary>Adds a SKU with no stock, or renames an existing one. Stock is never touched here.</summary>
+    public async Task<Result<(InventoryItem Item, bool Created)>> UpsertProduct(string sku, string name, CancellationToken ct = default)
+    {
+        sku = (sku ?? "").Trim().ToUpperInvariant();
+        var p = new Dictionary<string, string[]>();
+        if (!IsValidSku(sku)) p["sku"] = ["A SKU is 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit."];
+        if (string.IsNullOrWhiteSpace(name)) p["name"] = ["Give the product a name."];
+        else if (name.Length > 200) p["name"] = ["Keep the name to 200 characters."];
+        if (p.Count > 0) return Result<(InventoryItem, bool)>.Fail(ErrorKind.Validation, "The product isn't valid.", p);
+        name = name.Trim();
+
+        for (var attempt = 1; attempt <= _opt.MaxAttempts; attempt++)
+        {
+            var item = await store.GetInventory(sku, ct);
+            if (item is not null && item.Name == name) return Result<(InventoryItem, bool)>.Success((item, false));
+            var next = item is null ? new InventoryItem(sku, name, 0, 0, 1) : item with { Name = name, Version = item.Version + 1 };
+            var changes = new Changeset();
+            changes.Inventory.Add(new(next, item?.Version));
+            if (await store.Commit(changes, ct) == CommitStatus.Committed) return Result<(InventoryItem, bool)>.Success((next, item is null));
+            await Lost(attempt, ct);
+        }
+        return Result<(InventoryItem, bool)>.Fail(ErrorKind.Contention, "Too many simultaneous changes to this SKU. Retry.");
+    }
+
+    /// <summary>
+    /// Corrects on-hand stock after a count, damage or loss. A correction can't take away units that are
+    /// promised to orders: cancel or reallocate those first. Found units go to waiting backorders, like a restock.
+    /// </summary>
+    public async Task<Result<RestockResult>> Adjust(string sku, int delta, string reason, CancellationToken ct = default)
+    {
+        var p = new Dictionary<string, string[]>();
+        if (delta == 0 || Math.Abs(delta) > 100_000) p["delta"] = ["Change on-hand stock by between 1 and 100,000 units, up or down."];
+        if (string.IsNullOrWhiteSpace(reason)) p["reason"] = ["Say why (a cycle count, damage, loss), so the change can be explained later."];
+        else if (reason.Length > 200) p["reason"] = ["Keep the reason to 200 characters."];
+        if (p.Count > 0) return Result<RestockResult>.Fail(ErrorKind.Validation, "The adjustment isn't valid.", p);
+
+        for (var attempt = 1; attempt <= _opt.MaxAttempts; attempt++)
+        {
+            var item = await store.GetInventory(sku, ct);
+            if (item is null) return Result<RestockResult>.Fail(ErrorKind.NotFound, $"There's no SKU '{sku}'.");
+            var onHand = item.OnHand + delta;
+            if (onHand < item.Reserved)
+                return Result<RestockResult>.Fail(ErrorKind.InvalidTransition,
+                    $"{item.Sku} has {item.OnHand} on hand and {item.Reserved} promised to orders, so on-hand can't go below {item.Reserved}. Cancel or ship those orders first.");
+            var changes = new Changeset();
+            changes.Inventory.Add(new(item with { OnHand = onHand, Version = item.Version + 1 }, item.Version));
+            if (await store.Commit(changes, ct) == CommitStatus.Committed)
+            {
+                var allocated = delta > 0 ? await AllocateBackorders(item.Sku, ct) : Array.Empty<Order>();
+                var after = await store.GetInventory(item.Sku, ct) ?? item;
+                return Result<RestockResult>.Success(new(after, allocated));
+            }
+            await Lost(attempt, ct);
+        }
+        return Result<RestockResult>.Fail(ErrorKind.Contention, "Too many simultaneous changes to this SKU. Retry.");
+    }
 }

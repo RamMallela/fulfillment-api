@@ -2,7 +2,10 @@
 // guarantees held: nothing oversold, retries never duplicated, no negative stock. It behaves like a
 // well-written client: a 503 (too much contention) is retried after Retry-After with the same key.
 //
-//   dotnet run --project tools/Fulfillment.LoadTest -- --url http://localhost:8080 --seconds 20 --clients 32
+//   dotnet run --project tools/Fulfillment.LoadTest -- --url http://localhost:8080 --admin-key <key>
+//
+// With --admin-key it creates a tenant and key of its own, then its products, so it exercises the whole
+// operator flow. Use --key to run as an existing tenant instead, or neither against an API in open mode.
 //
 // The API's rate limit has to be raised for this (it allows 60 requests a second per client by default):
 //   Fulfillment__RateLimit__PerSecond=1000000 Fulfillment__RateLimit__Burst=1000000
@@ -19,6 +22,8 @@ var url = Arg("--url", "http://localhost:8080");
 var seconds = int.Parse(Arg("--seconds", "20"), CultureInfo.InvariantCulture);
 var clients = int.Parse(Arg("--clients", "32"), CultureInfo.InvariantCulture);
 var label = Arg("--label", "");
+var adminKey = Arg("--admin-key", "");
+var apiKey = Arg("--key", "");
 
 using var handler = new SocketsHttpHandler { MaxConnectionsPerServer = 512, PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
 using var http = new HttpClient(handler) { BaseAddress = new Uri(url), Timeout = TimeSpan.FromSeconds(30) };
@@ -34,11 +39,30 @@ var heading = $"Load test: {(label.Length > 0 ? label : storage)} storage, {clie
 Console.WriteLine(heading);
 report.AppendLine(CultureInfo.InvariantCulture, $"### {heading}").AppendLine();
 
-const string Hot = "LAMP-DESK-LED"; // kept out of the sustained phase, for the hot-SKU test
-var skus = (await http.GetFromJsonAsync<JsonElement>("/v1/inventory", json)).EnumerateArray()
-    .Select(i => i.GetProperty("sku").GetString()!).Where(s => s != Hot).ToArray();
-string Run() => Guid.NewGuid().ToString("N")[..8];
-var run = Run();
+var run = Guid.NewGuid().ToString("N")[..8];
+
+if (adminKey.Length > 0)
+{
+    // Act as the operator onboarding a brand: a tenant, then a key for it.
+    var tenant = $"load-{run}";
+    var admin = new HttpRequestMessage(HttpMethod.Post, "/admin/tenants") { Content = JsonContent.Create(new { id = tenant, name = "Load test" }, options: json) };
+    admin.Headers.Authorization = new("Bearer", adminKey);
+    (await http.SendAsync(admin)).EnsureSuccessStatusCode();
+    var keyReq = new HttpRequestMessage(HttpMethod.Post, $"/admin/tenants/{tenant}/keys") { Content = JsonContent.Create(new { name = "load-test" }, options: json) };
+    keyReq.Headers.Authorization = new("Bearer", adminKey);
+    using var keyRes = await http.SendAsync(keyReq);
+    keyRes.EnsureSuccessStatusCode();
+    apiKey = (await keyRes.Content.ReadFromJsonAsync<JsonElement>(json)).GetProperty("secret").GetString()!;
+    report.AppendLine(CultureInfo.InvariantCulture, $"Ran as tenant `{tenant}`, created with the admin API.").AppendLine();
+}
+if (apiKey.Length > 0) http.DefaultRequestHeaders.Authorization = new("Bearer", apiKey);
+
+// Products of its own: seven for steady traffic, and a fresh one per run for the hot-SKU test, so that
+// starts from exactly 50 units whatever earlier runs left behind.
+var skus = Enumerable.Range(1, 7).Select(i => $"LOAD-{i}").ToArray();
+var Hot = $"HOT-{run}".ToUpperInvariant();
+foreach (var sku in skus.Append(Hot))
+    (await http.PutAsJsonAsync($"/v1/inventory/{sku}", new { name = $"Load test {sku}" }, json)).EnsureSuccessStatusCode();
 
 /* ---------- 1. Sustained traffic: place an order, then read it back ---------- */
 
@@ -74,10 +98,7 @@ if (place.Errors > 0) problems.Add($"{place.Errors} order placements failed unde
 
 /* ---------- 2. Hot SKU: 200 simultaneous orders for 50 units ---------- */
 
-var before = await Item(Hot);
-// Top the lamp up to 50 available. (Restocking serves waiting backorders first, so on a database that
-// has seen earlier runs it can end up lower; the check below uses whatever is actually available.)
-if (before.Available < 50) (await Post($"/v1/inventory/{Hot}/restock", new { quantity = 50 - before.Available }, "loadtest-setup")).EnsureSuccessStatusCode();
+(await Post($"/v1/inventory/{Hot}/restock", new { quantity = 50 }, "loadtest-setup")).EnsureSuccessStatusCode();
 var start = await Item(Hot);
 var target = start.Available;
 var hot = new Recorder();
@@ -92,7 +113,7 @@ var after = await Item(Hot);
 var allocated = outcomes.Count(s => s == "allocated");
 var backordered = outcomes.Count(s => s == "backordered");
 report.AppendLine(CultureInfo.InvariantCulture,
-    $"**Hot SKU:** 200 simultaneous orders for the last {target} lamps: **{allocated} allocated, {backordered} backordered**, {hot.Errors} errors; p99 {hot.P(0.99):0} ms. ")
+    $"**Hot SKU:** 200 simultaneous orders for the last {target} units of one SKU: **{allocated} allocated, {backordered} backordered**, {hot.Errors} errors; p99 {hot.P(0.99):0} ms. ")
     .AppendLine(CultureInfo.InvariantCulture, $"Reserved went from {start.Reserved} to {after.Reserved} (+{after.Reserved - start.Reserved}); available is {after.Available}.").AppendLine();
 if (allocated != Math.Min(target, 200) || after.Reserved - start.Reserved != allocated || after.Available < 0)
     problems.Add($"Hot SKU: {allocated} allocated for {target} available, reserved +{after.Reserved - start.Reserved}, available {after.Available}.");
@@ -102,7 +123,7 @@ if (hot.Errors > 0) problems.Add($"Hot SKU: {hot.Errors} requests failed: {strin
 
 var storm = await Task.WhenAll(Enumerable.Range(0, 50).Select(_ => Task.Run(async () =>
 {
-    using var res = await PlaceOrder(new { lines = new[] { new { sku = "MUG-CER-12", quantity = 1 } } }, $"storm-{run}", $"storm-{run}");
+    using var res = await PlaceOrder(new { lines = new[] { new { sku = skus[0], quantity = 1 } } }, $"storm-{run}", $"storm-{run}");
     return res.StatusCode == HttpStatusCode.Created ? (await res.Content.ReadFromJsonAsync<JsonElement>(json)).GetProperty("id").GetString() : $"HTTP {(int)res.StatusCode}";
 })));
 var distinct = storm.Distinct().ToList();

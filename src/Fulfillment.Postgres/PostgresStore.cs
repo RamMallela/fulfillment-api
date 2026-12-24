@@ -29,31 +29,48 @@ public sealed class PostgresStoreOptions
 public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
 {
     readonly NpgsqlDataSource _db;
+    readonly bool _ownsDb;
+    readonly string? _schema;
     readonly PostgresStoreOptions _opt;
     readonly Lazy<Task> _ready;
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
+    /// <summary>A store with its own connection pool, in the connection string's default schema.</summary>
     public PostgresStore(string connectionString, PostgresStoreOptions? options = null)
+        : this(NpgsqlDataSource.Create(connectionString), null, options, ownsDb: true) { }
+
+    /// <summary>
+    /// A store in its own schema on a shared connection pool: one per tenant. The schema is created on
+    /// first use. Every connection is pointed at the schema as it's opened, so each tenant's queries only
+    /// ever see that tenant's tables.
+    /// </summary>
+    public PostgresStore(NpgsqlDataSource db, string schema, PostgresStoreOptions? options = null)
+        : this(db, schema, options, ownsDb: false) { }
+
+    PostgresStore(NpgsqlDataSource db, string? schema, PostgresStoreOptions? options, bool ownsDb)
     {
-        _db = NpgsqlDataSource.Create(connectionString);
+        if (schema is not null && !Migrations.IsSafeName(schema)) throw new ArgumentException($"'{schema}' isn't a safe schema name.", nameof(schema));
+        _db = db;
+        _ownsDb = ownsDb;
+        _schema = schema;
         _opt = options ?? new();
         _ready = new(Prepare, LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
-    public ValueTask DisposeAsync() => _db.DisposeAsync();
+    public ValueTask DisposeAsync() => _ownsDb ? _db.DisposeAsync() : ValueTask.CompletedTask;
 
     /* ---------- Setup ---------- */
 
     async Task Prepare()
     {
-        await using var conn = await _db.OpenConnectionAsync();
+        await using var conn = await OpenRaw(CancellationToken.None);
         await using var tx = await conn.BeginTransactionAsync();
         if (_opt.ApplySchema)
         {
-            // Instances starting together take turns, so concurrent CREATE ... IF NOT EXISTS can't collide.
             await Exec(conn, tx, "SELECT pg_advisory_xact_lock(74616)", CancellationToken.None);
-            await Exec(conn, tx, Schema(), CancellationToken.None);
+            if (_schema is not null) await Exec(conn, tx, $"CREATE SCHEMA IF NOT EXISTS {_schema}", CancellationToken.None);
+            await Migrations.Apply(conn, tx, "store", CancellationToken.None);
         }
         if (_opt.SeedCatalog)
             foreach (var item in Catalog.Starter)
@@ -62,18 +79,17 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
         await tx.CommitAsync();
     }
 
-    static string Schema()
+    async Task<NpgsqlConnection> OpenRaw(CancellationToken ct)
     {
-        using var stream = typeof(PostgresStore).Assembly.GetManifestResourceStream("Fulfillment.Postgres.schema.sql")
-            ?? throw new InvalidOperationException("schema.sql isn't embedded in the assembly.");
-        using var reader = new StreamReader(stream);
-        return reader.ReadToEnd();
+        var conn = await _db.OpenConnectionAsync(ct);
+        if (_schema is not null) await Exec(conn, null, $"SET search_path TO {_schema}", ct);
+        return conn;
     }
 
     async Task<NpgsqlConnection> Open(CancellationToken ct)
     {
         await _ready.Value.WaitAsync(ct);
-        return await _db.OpenConnectionAsync(ct);
+        return await OpenRaw(ct);
     }
 
     /// <summary>Adds or replaces a SKU's stock directly, for seeding and tests.</summary>
@@ -96,7 +112,7 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
     /* ---------- Reads ---------- */
 
     const string InventoryColumns = "sku, name, on_hand, reserved, version";
-    const string OrderColumns = "id, client_id, status, version, created_at, lines, history";
+    const string OrderColumns = "id, client_id, status, version, created_at, lines, history, reference, ship_to";
     const string DeliveryColumns = "id, event_id, subscription_id, state, attempts, next_attempt_at, delivered_at, last_error";
 
     public async Task<InventoryItem?> GetInventory(string sku, CancellationToken ct = default) =>
@@ -236,18 +252,20 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
             {
                 ("id", order.Id), ("client", order.ClientId), ("status", order.Status.ToString()), ("version", order.Version),
                 ("created", Utc(order.CreatedAt)), ("lines", ToJson(order.Lines)), ("history", ToJson(order.History)),
+                ("reference", order.Reference), ("ship_to", order.ShipTo is null ? null : ToJson(order.ShipTo)),
             };
             string sql;
             if (expected is null)
                 sql = """
-                    INSERT INTO orders (id, client_id, status, version, created_at, lines, history)
-                    VALUES (@id, @client, @status, @version, @created, @lines::jsonb, @history::jsonb) ON CONFLICT DO NOTHING
+                    INSERT INTO orders (id, client_id, status, version, created_at, lines, history, reference, ship_to)
+                    VALUES (@id, @client, @status, @version, @created, @lines::jsonb, @history::jsonb, @reference::text, @ship_to::jsonb) ON CONFLICT DO NOTHING
                     """;
             else
             {
                 args.Add(("expected", expected));
                 sql = """
-                    UPDATE orders SET status = @status, version = @version, lines = @lines::jsonb, history = @history::jsonb
+                    UPDATE orders SET status = @status, version = @version, lines = @lines::jsonb, history = @history::jsonb,
+                        reference = @reference::text, ship_to = @ship_to::jsonb
                     WHERE id = @id AND version = @expected
                     """;
             }
@@ -269,7 +287,7 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
 
     /* ---------- Plumbing ---------- */
 
-    static async Task<int> Exec(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql, CancellationToken ct, params (string Name, object? Value)[] args)
+    internal static async Task<int> Exec(NpgsqlConnection conn, NpgsqlTransaction? tx, string sql, CancellationToken ct, params (string Name, object? Value)[] args)
     {
         await using var cmd = new NpgsqlCommand(sql, conn, tx);
         foreach (var (name, value) in args) cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
@@ -302,7 +320,7 @@ public sealed class PostgresStore : IFulfillmentStore, IAsyncDisposable
 
     static Order ReadOrder(NpgsqlDataReader r) => new(
         r.GetString(0), r.GetString(1), FromJson<OrderLine[]>(r.GetString(5)), Enum.Parse<OrderStatus>(r.GetString(2)),
-        r.GetInt64(3), Time(r, 4), FromJson<StatusChange[]>(r.GetString(6)));
+        r.GetInt64(3), Time(r, 4), FromJson<StatusChange[]>(r.GetString(6)), MaybeString(r, 7), r.IsDBNull(8) ? null : FromJson<Address>(r.GetString(8)));
 
     static OrderEvent ReadEvent(NpgsqlDataReader r) => new(
         r.GetString(0), r.GetString(1), r.GetString(2), Enum.Parse<OrderStatus>(r.GetString(3)), r.GetInt64(4), Time(r, 5));

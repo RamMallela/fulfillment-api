@@ -15,6 +15,15 @@ public sealed record StatusChange(OrderStatus Status, DateTimeOffset At, string?
 /// and a write that expects an older version is refused, so two requests can't both act on the same
 /// snapshot.
 /// </summary>
+/// <summary>Where an order ships. Country is a two-letter ISO 3166 code such as "US".</summary>
+public sealed record Address(string Name, string Line1, string? Line2, string City, string? Region, string PostalCode, string Country, string? Phone = null);
+
+/// <summary>
+/// What a client sends to place an order. Reference is the client's own id for it (a Shopify order number,
+/// say), kept so either side can find the order by the other's id.
+/// </summary>
+public sealed record OrderRequest(IReadOnlyList<OrderLine> Lines, string? Reference = null, Address? ShipTo = null);
+
 public sealed record Order(
     string Id,
     string ClientId,
@@ -22,7 +31,9 @@ public sealed record Order(
     OrderStatus Status,
     long Version,
     DateTimeOffset CreatedAt,
-    IReadOnlyList<StatusChange> History)
+    IReadOnlyList<StatusChange> History,
+    string? Reference = null,
+    Address? ShipTo = null)
 {
     public bool IsFinal => Status is OrderStatus.Shipped or OrderStatus.Cancelled;
 

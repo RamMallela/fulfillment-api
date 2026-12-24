@@ -68,7 +68,10 @@ public sealed class TestApi : IAsyncDisposable
         {
             b.WebHost.UseUrls("http://127.0.0.1:0");
             b.Logging.ClearProviders();
-            b.Configuration.AddInMemoryCollection(settings ?? []);
+            // Open mode (no keys) unless a test asks for API keys.
+            var all = new Dictionary<string, string?> { ["Fulfillment:Auth:Mode"] = "Open" };
+            foreach (var (k, v) in settings ?? []) all[k] = v;
+            b.Configuration.AddInMemoryCollection(all);
             configure?.Invoke(b);
         });
         await app.StartAsync();
